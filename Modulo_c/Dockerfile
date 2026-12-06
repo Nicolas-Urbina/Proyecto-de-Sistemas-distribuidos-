@@ -11,7 +11,7 @@ RUN go mod download || true
 COPY . .
 
 # Compilar binario estático
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/server ./src/main.go
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/server ./src
 
 # Etapa 2: Contenedor ligero de ejecución
 FROM alpine:latest

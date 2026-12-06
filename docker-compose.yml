@@ -34,7 +34,8 @@ services:
     environment:
       DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@db-relacional:5432/${DB_NAME}
     depends_on:
-      - db-relacional
+      db-relacional:
+        condition: service_healthy
     networks:
       - distributed-network
       - db-relacional-net
@@ -46,7 +47,7 @@ services:
         - -c
         - |
           import urllib.request
-          urllib.request.urlopen("http://localhost:5000/", timeout=3)
+          urllib.request.urlopen("http://localhost:5000/bd/listo", timeout=3)
       interval: 10s
       timeout: 5s
       retries: 5
