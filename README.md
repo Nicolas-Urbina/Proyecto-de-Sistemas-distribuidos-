@@ -2,54 +2,136 @@
 
 ## Levantar el sistema
 
-El archivo [`docker-compose.yml`](./docker-compose.yml) se encuentra en la raíz
-del repositorio porque coordina todos los servicios del proyecto:
+El archivo [`docker-compose.yml`](./docker-compose.yml) define tres instancias
+de cada módulo y tres balanceadores NGINX:
 
-- **Módulo A**: gateway HTTP, publicado en un puerto local dinámico para poder
-  escalar sus instancias sin conflictos.
-- **Módulo B**: servicio de transacciones, disponible únicamente dentro de la
-  red de Docker en el puerto `5000`.
-- **Módulo C**: servicio de auditoría, disponible únicamente dentro de la red
-  de Docker en el puerto `6001`.
-- **MongoDB**: base de datos de auditoría con el volumen persistente
-  `mongo-data`.
+- **NGINX A** es el único punto de entrada de los módulos y publica
+  `127.0.0.1:8080`; distribuye hacia A1–A3 en `8080`.
+- **NGINX B** distribuye internamente en el puerto `5000` hacia B1–B3.
+- **NGINX C** distribuye internamente en el puerto `6001` hacia C1–C3.
+- B conserva el acceso a PostgreSQL; C conserva el acceso a MongoDB.
 
-Desde la raíz del repositorio:
+Desde la raíz del repositorio, crea `.env` si todavía no existe y levanta el
+stack:
 
 ```bash
 cp .env.example .env
-docker compose up -d --build --scale modulo-a=3 --scale modulo-b=3 --scale modulo-c=3
-```
-
-El archivo `.env` es necesario para configurar PostgreSQL. No lo subas al
-repositorio: puede contener credenciales reales. Las tres instancias de cada
-módulo se comunican mediante DNS de Compose (`modulo-b` y `modulo-c`). Para
-acceder al Módulo A y a PostgreSQL desde el host, consulta los puertos
-asignados:
-
-```bash
+docker compose up -d --build
 docker compose ps
 ```
 
-En los ejemplos HTTP siguientes, sustituye `<PUERTO_A>` por uno de los puertos
-asignados a A que aparecen en la columna `PORTS`.
+En Windows PowerShell, el primer comando puede reemplazarse por
+`Copy-Item .env.example .env`. El `.env` configura PostgreSQL y no debe
+subirse al repositorio. La publicación preexistente de los puertos de las
+bases se conserva; entre los módulos de aplicación, solamente NGINX A se
+publica en el host. Ningún puerto de A1–A3, B1–B3, C1–C3, NGINX B o NGINX C se
+publica.
 
-Cada puerto publicado de A apunta al puerto interno `8080`. Los endpoints
-`/health` de los tres módulos informan el estado y el hostname de su contenedor.
-Para comprobar el estado y los logs:
+Para comprobar estado y logs:
 
 ```bash
 docker compose ps
-docker compose logs -f modulo-a modulo-b modulo-c
+docker compose logs -f nginx-a nginx-b nginx-c
 ```
 
-Para detener los servicios:
+Para detener los servicios sin borrar datos:
 
 ```bash
 docker compose down
 ```
 
-Este comando conserva los volúmenes de PostgreSQL y MongoDB.
+Este comando conserva los volúmenes `pg-data` y `mongo-data`. No uses
+`docker compose down -v` si deseas conservarlos.
+
+## Balanceo, tolerancia a fallos y observabilidad
+
+Los upstreams usan Round Robin (algoritmo predeterminado de NGINX). Cada
+instancia tiene un nombre DNS explícito (`modulo-a1`, ..., `modulo-c3`) y
+NGINX consulta el DNS embebido de Docker (`127.0.0.11`) cada 5 segundos. La
+opción `resolve` actualiza las direcciones cuando se recrea un contenedor. Los
+logs de acceso incluyen la IP y puerto del upstream (`upstream=<IP:puerto>`)
+y el estado. Para identificar la instancia, compárala con el hostname
+(`instance_id`) de `/health` y las IP actuales de los contenedores:
+
+```bash
+docker inspect -f '{{.Name}} {{range $networkName, $network := .NetworkSettings.Networks}}{{$networkName}}={{$network.IPAddress}} {{end}}' $(docker compose ps -q modulo-a1 modulo-a2 modulo-a3)
+docker inspect -f '{{.Name}} {{range $networkName, $network := .NetworkSettings.Networks}}{{$networkName}}={{$network.IPAddress}} {{end}}' $(docker compose ps -q modulo-b1 modulo-b2 modulo-b3)
+docker inspect -f '{{.Name}} {{range $networkName, $network := .NetworkSettings.Networks}}{{$networkName}}={{$network.IPAddress}} {{end}}' $(docker compose ps -q modulo-c1 modulo-c2 modulo-c3)
+```
+
+Los `healthcheck` de Docker se mantienen y verifican cada instancia y cada
+balanceador para el estado del contenedor y el orden de arranque. NGINX Open
+Source no incluye health checks activos de upstream. NGINX usa detección
+pasiva (`max_fails=1`, `fail_timeout=10s`): una conexión fallida excluye
+temporalmente esa instancia y, al vencer el intervalo, vuelve a probarla con
+tráfico real. No se garantiza una transición instantánea según el `healthcheck`
+de Docker.
+
+Los proxies esperan hasta 3 segundos para conectar y 30 segundos al enviar o
+leer. Tienen un único intento (`proxy_next_upstream_tries 1`) para no reenviar
+una petición que podría haber sido procesada; no se habilita
+`non_idempotent`, por lo que NGINX no reintenta automáticamente POST después
+de enviarlo. Durante la detección pasiva, la primera petición que encuentre
+una instancia caída puede fallar; las siguientes usarán instancias disponibles.
+
+Los tres balanceadores son puntos únicos de falla: no tienen réplicas ni
+failover propio.
+
+### Comprobar Round Robin
+
+Las instancias devuelven su hostname en `/health`. Ejecuta cada bucle y
+confirma que aparecen los tres hostnames respectivos:
+
+```bash
+docker compose exec -T nginx-a sh -c 'for i in 1 2 3 4 5 6 7 8 9; do wget -qO- http://127.0.0.1:8080/health; echo; done'
+docker compose exec -T nginx-b sh -c 'for i in 1 2 3 4 5 6 7 8 9; do wget -qO- http://127.0.0.1:5000/health; echo; done'
+docker compose exec -T nginx-c sh -c 'for i in 1 2 3 4 5 6 7 8 9; do wget -qO- http://127.0.0.1:6001/health; echo; done'
+```
+
+El registro de cada balanceador permite verificar las direcciones upstream:
+
+```bash
+docker compose logs nginx-a nginx-b nginx-c
+```
+
+### Comprobar caída y recuperación de réplicas
+
+Detén una instancia por módulo. Repite los bucles anteriores: después de que
+NGINX observe el fallo, deben seguir respondiendo las otras dos instancias de
+cada módulo. Luego inicia las réplicas y repite las solicitudes; después de
+que Docker las marque saludables y se actualice DNS (hasta 5 segundos), deben
+volver a aparecer en las respuestas.
+
+```bash
+docker compose stop modulo-a1 modulo-b1 modulo-c1
+docker compose ps
+# Ejecutar nuevamente los tres bucles de /health
+docker compose start modulo-a1 modulo-b1 modulo-c1
+docker compose ps
+# Esperar estado healthy y repetir los tres bucles
+```
+
+Los servicios se identifican individualmente en los logs y estados:
+
+```bash
+docker compose logs nginx-a nginx-b nginx-c
+docker compose ps
+```
+
+### Comprobar rutas y persistencia
+
+El gateway público sigue atendiendo las mismas rutas y métodos, ahora detrás
+de NGINX A. Comprueba el flujo de escritura ya documentado (`POST
+/api/transacciones` o `POST /api/pedidos`) y luego consulta los registros:
+
+```bash
+curl -i http://localhost:8080/api/salud
+curl -i http://localhost:8080/api/pedidos
+curl -i http://localhost:8080/api/auditoria
+```
+
+En PowerShell, `curl.exe` evita el alias de `Invoke-WebRequest`. No se
+modificaron las bases ni sus volúmenes.
 
 ## Endpoint principal
 
@@ -59,7 +141,7 @@ El gateway también permite registrar un pedido mediante el flujo completo
 Módulo A → Módulo B → Módulo C:
 
 ```http
-POST http://localhost:<PUERTO_A>/api/pedidos
+POST http://localhost:8080/api/pedidos
 Content-Type: application/json
 ```
 
@@ -80,7 +162,7 @@ el identificador del pedido, su estado y la auditoría asociada.
 ### Consultar pedidos
 
 ```http
-GET http://localhost:<PUERTO_A>/api/pedidos
+GET http://localhost:8080/api/pedidos
 ```
 
 Módulo A reenvía esta solicitud a `GET /pedidos` del Módulo B y devuelve su
@@ -104,7 +186,7 @@ que debe implementar B es:
 ### Asignar repartidor
 
 ```http
-POST http://localhost:<PUERTO_A>/api/entregas/asignar
+POST http://localhost:8080/api/entregas/asignar
 Content-Type: application/json
 ```
 
@@ -138,7 +220,7 @@ Para cambiar las rutas internas sin modificar A, se pueden configurar
 ### Actualizar estado de entrega
 
 ```http
-PATCH http://localhost:<PUERTO_A>/api/entregas/{pedido_id}/estado
+PATCH http://localhost:8080/api/entregas/{pedido_id}/estado
 Content-Type: application/json
 ```
 
@@ -168,7 +250,7 @@ validar las transiciones.
 ### Consultar seguimiento
 
 ```http
-GET http://localhost:<PUERTO_A>/api/entregas/{pedido_id}
+GET http://localhost:8080/api/entregas/{pedido_id}
 ```
 
 A reenvía la solicitud a `GET /pedidos/{pedido_id}/seguimiento` de B y devuelve
@@ -196,7 +278,7 @@ su respuesta JSON sin conocer cómo se almacena el historial. B puede responder:
 El gateway recibe transacciones mediante:
 
 ```http
-POST http://localhost:<PUERTO_A>/api/transacciones
+POST http://localhost:8080/api/transacciones
 Content-Type: application/json
 ```
 
@@ -236,7 +318,7 @@ para probar el flujo desde Postman.
 Configura:
 
 - Método: `POST`
-- URL: `http://localhost:<PUERTO_A>/api/transacciones`
+- URL: `http://localhost:8080/api/transacciones`
 - Header: `Content-Type: application/json`
 - Body → raw → JSON:
 
@@ -251,15 +333,13 @@ Configura:
 ```
 
 Una operación correcta devuelve `201` e incluye `transaccion` y `auditoria`.
-También puedes comprobar dependencias directamente desde el gateway:
+El endpoint de salud de una instancia A puede consultarse de forma balanceada:
 
 ```bash
-A_PORT=$(docker compose port --index 1 modulo-a 8080 | cut -d: -f2)
-curl -i "http://127.0.0.1:${A_PORT}/api/transacciones"
+curl -i http://localhost:8080/health
 ```
 
-Ese `GET` normalmente devolverá `404`, pero confirma que el gateway está
-respondiendo. Para una prueba real usa el `POST` anterior.
+La respuesta incluye `instance_id` para identificar cuál A atendió la petición.
 
 ## Verificación de persistencia y salud
 
@@ -267,7 +347,7 @@ El gateway expone endpoints para comprobar las bases sin conectarse directamente
 desde Postman a los contenedores internos:
 
 ```http
-GET http://localhost:<PUERTO_A>/api/salud
+GET http://localhost:8080/api/salud
 ```
 
 Devuelve `200` solamente cuando PostgreSQL y MongoDB responden. Si alguna base
@@ -276,9 +356,9 @@ no está disponible devuelve `503`, indicando cuál dependencia falló.
 Para comprobar los datos guardados:
 
 ```http
-GET http://localhost:<PUERTO_A>/api/pedidos
-GET http://localhost:<PUERTO_A>/api/auditoria
-GET http://localhost:<PUERTO_A>/api/entregas/{pedido_id}
+GET http://localhost:8080/api/pedidos
+GET http://localhost:8080/api/auditoria
+GET http://localhost:8080/api/entregas/{pedido_id}
 ```
 
 `/api/pedidos` consulta PostgreSQL, `/api/auditoria` consulta la colección
@@ -289,7 +369,7 @@ memoria si la base correspondiente está caída.
 Para eliminar una transacción/pedido y sus auditorías asociadas:
 
 ```http
-DELETE http://localhost:<PUERTO_A>/api/transacciones/{transaccion_id}
+DELETE http://localhost:8080/api/transacciones/{transaccion_id}
 ```
 
 El gateway coordina `DELETE /transacciones/{transaccion_id}` en B y
@@ -300,8 +380,8 @@ respuesta será `503` y avisará que puede haber datos pendientes de limpieza.
 Los endpoints internos también pueden probarse dentro de la red:
 
 ```http
-DELETE http://modulo-b:5000/transacciones/{transaccion_id}
-DELETE http://modulo-c:6001/auditoria?transaccion_id={transaccion_id}
+DELETE http://nginx-b:5000/transacciones/{transaccion_id}
+DELETE http://nginx-c:6001/auditoria?transaccion_id={transaccion_id}
 ```
 
 Cuando se crea una transacción o pedido, A primero solicita el registro a B y
@@ -315,27 +395,30 @@ reversión pudo completarse. Esto implementa una transacción compensatoria
 
 ### Servicios, DNS y redes
 
-Compose crea una red virtual para los servicios. Dentro de esa red, los nombres
-de servicio funcionan como DNS: por ejemplo, `modulo-b` resuelve al contenedor
-de B y `db-nosql` al de MongoDB. No se debe usar `localhost` entre contenedores,
-porque allí significa “este mismo contenedor”. Docker puede cambiar la IP de un
-contenedor al recrearlo, pero vuelve a resolver el nombre del servicio, por lo
-que los demás servicios no necesitan conocer esa IP.
+Compose crea redes virtuales para los servicios. Dentro de la red de aplicación,
+los nombres `nginx-b` y `nginx-c` apuntan a los balanceadores internos; cada
+NGINX resuelve por DNS los nombres individuales `modulo-a1`–`modulo-a3`,
+`modulo-b1`–`modulo-b3` o `modulo-c1`–`modulo-c3`. No se debe usar `localhost`
+entre contenedores, porque allí significa “este mismo contenedor”. El DNS
+embebido de Docker y la opción NGINX `resolve` permiten actualizar las IP al
+recrear las réplicas.
 
 Este proyecto usa dos redes:
 
-- `distributed-network`: comunicación de A, C y MongoDB.
+- `distributed-network`: módulos A, B y C, tres NGINX y MongoDB.
 - `db-relacional-net`: comunicación privada entre B y PostgreSQL.
+- `db-relacional-admin-net`: conexión administrativa a PostgreSQL.
 
-Los puertos `expose` son internos. Solo A (`8080`) y MongoDB (`27017`) están
-publicados en el host actualmente. `depends_on` ordena el arranque y los
-`healthcheck` verifican disponibilidad; no reemplaza el manejo de errores de la
-aplicación.
+Los puertos `expose` son internos. NGINX A publica `127.0.0.1:8080`; B y C de
+aplicación y sus balanceadores son internos. Se conservan las publicaciones
+preexistentes de PostgreSQL y MongoDB. `depends_on` espera los estados
+saludables iniciales; los `healthcheck` de Docker no son health checks activos
+de upstream en NGINX.
 
 ### Comunicación y sockets
 
 Los servicios se comunican mediante HTTP sobre TCP usando los nombres DNS y
-puertos internos (`modulo-b:5000`, `modulo-c:6001`). El “socket” es el extremo
+puertos internos (`nginx-b:5000`, `nginx-c:6001`). El “socket” es el extremo
 de esa conexión TCP; no se está usando el `docker.sock` del host. Montar
 `/var/run/docker.sock` no es necesario para este proyecto y daría permisos muy
 amplios al contenedor.
