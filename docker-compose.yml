@@ -69,13 +69,22 @@ x-modulo-c: &modulo-c
     - "6001"
   environment:
     PORT: "6001"
-    MONGO_URI: mongodb://db-nosql:27017
     MONGO_DB: auditoria_db
+    MONGO_URI_FILE: /run/mongo-client/mongo-uri
   depends_on:
-    db-nosql:
+    mongodb1:
       condition: service_healthy
+    mongodb2:
+      condition: service_healthy
+    mongodb3:
+      condition: service_healthy
+    mongodb-bootstrap:
+      condition: service_completed_successfully
+  volumes:
+    - mongo-client-secrets:/run/mongo-client:ro
   networks:
     - distributed-network
+    - mongodb-net
   restart: unless-stopped
   healthcheck:
     test:
@@ -88,6 +97,29 @@ x-modulo-c: &modulo-c
     timeout: 5s
     retries: 5
     start_period: 10s
+
+x-mongodb-node: &mongodb-node
+  image: mongo:7
+  entrypoint: ["/bin/bash", "/scripts/mongo-entrypoint.sh"]
+  expose:
+    - "27017"
+  restart: unless-stopped
+  healthcheck:
+    test:
+      - CMD
+      - /bin/bash
+      - /scripts/mongo-healthcheck.sh
+    interval: 5s
+    timeout: 5s
+    retries: 12
+    start_period: 15s
+
+x-mongo-node-networks: &mongo-node-networks
+  - mongodb-net
+
+x-mongo-node-dependencies: &mongo-node-dependencies
+  mongo-secrets-init:
+    condition: service_completed_successfully
 
 x-etcd: &etcd
   image: quay.io/coreos/etcd:v3.5.21
@@ -277,6 +309,88 @@ services:
       retries: 5
       start_period: 5s
 
+  mongo-secrets-init:
+    image: mongo:7
+    entrypoint: ["/bin/bash", "/scripts/create-mongo-secrets.sh"]
+    volumes:
+      - mongo-keyfile-data:/run/mongo-keyfile
+      - mongo-bootstrap-secrets:/run/mongo-bootstrap
+      - mongo-client-secrets:/run/mongo-client
+      - ./infra/mongodb/create-mongo-secrets.sh:/scripts/create-mongo-secrets.sh:ro
+    network_mode: "none"
+    restart: "no"
+
+  mongodb1:
+    <<: *mongodb-node
+    hostname: mongodb1
+    volumes:
+      - mongo-data:/data/db
+      - mongo-keyfile-data:/run/mongo-keyfile:ro
+      - mongo-client-secrets:/run/mongo-client:ro
+      - ./infra/mongodb/mongo-entrypoint.sh:/scripts/mongo-entrypoint.sh:ro
+      - ./infra/mongodb/mongo-healthcheck.sh:/scripts/mongo-healthcheck.sh:ro
+    depends_on:
+      <<: *mongo-node-dependencies
+    networks: *mongo-node-networks
+
+  mongodb2:
+    <<: *mongodb-node
+    hostname: mongodb2
+    volumes:
+      - mongo2-data:/data/db
+      - mongo-keyfile-data:/run/mongo-keyfile:ro
+      - mongo-client-secrets:/run/mongo-client:ro
+      - ./infra/mongodb/mongo-entrypoint.sh:/scripts/mongo-entrypoint.sh:ro
+      - ./infra/mongodb/mongo-healthcheck.sh:/scripts/mongo-healthcheck.sh:ro
+    depends_on:
+      <<: *mongo-node-dependencies
+    networks: *mongo-node-networks
+
+  mongodb3:
+    <<: *mongodb-node
+    hostname: mongodb3
+    volumes:
+      - mongo3-data:/data/db
+      - mongo-keyfile-data:/run/mongo-keyfile:ro
+      - mongo-client-secrets:/run/mongo-client:ro
+      - ./infra/mongodb/mongo-entrypoint.sh:/scripts/mongo-entrypoint.sh:ro
+      - ./infra/mongodb/mongo-healthcheck.sh:/scripts/mongo-healthcheck.sh:ro
+    depends_on:
+      <<: *mongo-node-dependencies
+    networks: *mongo-node-networks
+
+  mongodb-bootstrap:
+    image: mongo:7
+    entrypoint: ["/bin/bash", "/scripts/bootstrap-mongo-replica-set.sh"]
+    volumes:
+      - mongo-bootstrap-secrets:/run/mongo-bootstrap:ro
+      - ./infra/mongodb/bootstrap-mongo-replica-set.sh:/scripts/bootstrap-mongo-replica-set.sh:ro
+      - ./infra/mongodb/init-replica-set.js:/scripts/init-replica-set.js:ro
+    environment:
+      MONGO_DB: auditoria_db
+      MONGO_REPLICA_SET: rs0
+    network_mode: "service:mongodb1"
+    depends_on:
+      mongodb1:
+        condition: service_healthy
+      mongodb2:
+        condition: service_healthy
+      mongodb3:
+        condition: service_healthy
+    restart: "no"
+
+  mongodb-admin:
+    image: mongo:7
+    entrypoint: ["/bin/bash", "/scripts/mongo-admin.sh"]
+    volumes:
+      - mongo-bootstrap-secrets:/run/mongo-bootstrap:ro
+      - ./infra/mongodb/mongo-admin.sh:/scripts/mongo-admin.sh:ro
+    networks:
+      - mongodb-net
+    profiles:
+      - mongo-tools
+    restart: "no"
+
   db-relacional:
     profiles:
       - legacy-migration
@@ -412,30 +526,6 @@ services:
   haproxy-postgres2:
     <<: *postgres-proxy
 
-  db-nosql:
-    image: mongo:7
-    container_name: db-nosql
-    ports:
-      - "27017:27017"
-    expose:
-      - "27017"
-    volumes:
-      - mongo-data:/data/db
-    networks:
-      - distributed-network
-    restart: unless-stopped
-    healthcheck:
-      test:
-        - CMD
-        - mongosh
-        - --quiet
-        - --eval
-        - db.adminCommand("ping").ok
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 20s
-
 networks:
   distributed-network:
     driver: bridge
@@ -450,9 +540,17 @@ networks:
   patroni-postgres-net:
     driver: bridge
     internal: true
+  mongodb-net:
+    driver: bridge
+    internal: true
 
 volumes:
   mongo-data:
+  mongo2-data:
+  mongo3-data:
+  mongo-keyfile-data:
+  mongo-bootstrap-secrets:
+  mongo-client-secrets:
   pg-data:
   etcd1-data:
   etcd2-data:

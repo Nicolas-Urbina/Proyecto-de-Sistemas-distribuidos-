@@ -25,13 +25,14 @@ func conectarMongo(urlMongo, nombreDB string) {
 		return
 	}
 
+	clienteMongo = cliente
+	coleccionAuditoria = cliente.Database(nombreDB).Collection("historial_transacciones")
+
 	errorPing := cliente.Ping(contexto, nil)
 	if errorPing != nil {
 		fmt.Println("[AVISO] MongoDB no respondió al ping:", errorPing)
 		return
 	}
 
-	fmt.Println("[OK] Conectado exitosamente a MongoDB en:", urlMongo)
-	clienteMongo = cliente
-	coleccionAuditoria = cliente.Database(nombreDB).Collection("historial_transacciones")
+	fmt.Println("[OK] Conectado a MongoDB.")
 }

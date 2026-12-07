@@ -72,7 +72,7 @@ func manejarAuditoria(respuesta http.ResponseWriter, peticion *http.Request) {
 			return
 		}
 
-		contextoGuardado, cancelarGuardado := context.WithTimeout(context.Background(), 3*time.Second)
+		contextoGuardado, cancelarGuardado := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancelarGuardado()
 		if _, errorInsertar := coleccionAuditoria.InsertOne(contextoGuardado, nuevaTraza); errorInsertar != nil {
 			fmt.Println("[ERROR] No se pudo guardar la auditoria en MongoDB:", errorInsertar)

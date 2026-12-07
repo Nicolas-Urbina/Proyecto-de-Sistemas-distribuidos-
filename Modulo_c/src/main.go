@@ -12,9 +12,10 @@ func main() {
 		puerto = "6001"
 	}
 
-	urlMongo := os.Getenv("MONGO_URI")
-	if urlMongo == "" {
-		urlMongo = "mongodb://localhost:27017"
+	urlMongo, errorURI := cargarMongoURI()
+	if errorURI != nil {
+		fmt.Println("[ERROR] No se pudo cargar la configuración de MongoDB:", errorURI)
+		os.Exit(1)
 	}
 
 	nombreDB := os.Getenv("MONGO_DB")

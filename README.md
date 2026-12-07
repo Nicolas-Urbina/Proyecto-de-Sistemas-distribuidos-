@@ -11,21 +11,26 @@ de cada módulo y tres balanceadores NGINX:
 - **NGINX C** distribuye internamente en el puerto `6001` hacia C1–C3.
 - B conserva el acceso a PostgreSQL; C conserva el acceso a MongoDB.
 
-Desde la raíz del repositorio, crea `.env` si todavía no existe y levanta el
-stack:
+PostgreSQL ya está migrado a un clúster Patroni de tres nodos con dos HAProxy.
+El servicio legado se conserva detenido y aislado en el perfil
+`legacy-migration`; el arranque normal no lo inicia. Si aún no existe `.env`,
+créalo desde el ejemplo:
 
 ```bash
 cp .env.example .env
-docker compose up -d --build
-docker compose ps
 ```
 
 En Windows PowerShell, el primer comando puede reemplazarse por
 `Copy-Item .env.example .env`. El `.env` configura PostgreSQL y no debe
-subirse al repositorio. La publicación preexistente de los puertos de las
-bases se conserva; entre los módulos de aplicación, solamente NGINX A se
-publica en el host. Ningún puerto de A1–A3, B1–B3, C1–C3, NGINX B o NGINX C se
-publica.
+subirse al repositorio. Inicia el stack normal con:
+
+```bash
+docker compose up -d --build
+```
+
+Entre los módulos de aplicación, solamente NGINX A se publica en
+`127.0.0.1:8080`. Ningún puerto de A1–A3, B1–B3, C1–C3, NGINX B, NGINX C ni
+los nodos de base de datos se publica directamente en el host.
 
 Para comprobar estado y logs:
 
@@ -34,14 +39,8 @@ docker compose ps
 docker compose logs -f nginx-a nginx-b nginx-c
 ```
 
-Para detener los servicios sin borrar datos:
-
-```bash
-docker compose down
-```
-
-Este comando conserva los volúmenes `pg-data` y `mongo-data`. No uses
-`docker compose down -v` si deseas conservarlos.
+`docker compose down` detiene todo el stack, pero conserva los volúmenes.
+Nunca uses `docker compose down -v`: eliminaría los datos persistentes.
 
 ## Balanceo, tolerancia a fallos y observabilidad
 
@@ -99,14 +98,17 @@ docker compose logs nginx-a nginx-b nginx-c
 Detén una instancia por módulo. Repite los bucles anteriores: después de que
 NGINX observe el fallo, deben seguir respondiendo las otras dos instancias de
 cada módulo. Luego inicia las réplicas y repite las solicitudes; después de
-que Docker las marque saludables y se actualice DNS (hasta 5 segundos), deben
-volver a aparecer en las respuestas.
+que Docker las marque saludables, espera hasta 15 segundos para cubrir la
+resolución DNS (5 segundos) y `fail_timeout` (10 segundos). Usa un timeout de
+cliente mayor a `proxy_connect_timeout` (3 segundos) para que NGINX alcance a
+registrar la falla upstream.
 
-```bash
+```powershell
 docker compose stop modulo-a1 modulo-b1 modulo-c1
 docker compose ps
 # Ejecutar nuevamente los tres bucles de /health
-docker compose start modulo-a1 modulo-b1 modulo-c1
+$replicas = docker compose ps --all -q modulo-a1 modulo-b1 modulo-c1
+docker start $replicas
 docker compose ps
 # Esperar estado healthy y repetir los tres bucles
 ```
@@ -132,6 +134,85 @@ curl -i http://localhost:8080/api/auditoria
 
 En PowerShell, `curl.exe` evita el alias de `Invoke-WebRequest`. No se
 modificaron las bases ni sus volúmenes.
+
+## MongoDB Replica Set (etapa actual)
+
+MongoDB 7 usa `rs0` con tres contenedores y volúmenes independientes:
+`mongodb1` (preferido como primario inicial), `mongodb2` y `mongodb3`. El
+volumen existente `mongo-data` se conserva y se reutiliza para `mongodb1`;
+`mongo2-data` y `mongo3-data` se crean para las réplicas nuevas. El bootstrap
+inicializa el Replica Set, crea un usuario administrativo y un usuario de
+aplicación con acceso limitado a `auditoria_db`, y espera un primario y dos
+secundarios antes de iniciar C.
+
+Las credenciales, la URI de aplicación y la clave interna del Replica Set se
+generan una sola vez en volúmenes Docker privados; no se escriben en `.env`, el
+repositorio ni los logs. La URI de C usa los tres nodos,
+`replicaSet=rs0`, `retryWrites=true` y `w=majority`. MongoDB no publica puertos
+al host y sólo se conecta a C por la red interna `mongodb-net`. La red no usa
+TLS; no conectes contenedores no confiables a esa red.
+
+### Corte seguro desde MongoDB standalone
+
+Antes de cambiar el volumen, crea y verifica un respaldo lógico en una
+ubicación segura fuera del repositorio. El despliegue pausa temporalmente las
+escrituras externas mientras `mongo-data` cambia de standalone a Replica Set.
+No borres volúmenes:
+
+```powershell
+docker exec db-nosql mongodump --db auditoria_db --archive=/tmp/mongo-pre-replicaset.archive.gz --gzip
+docker cp db-nosql:/tmp/mongo-pre-replicaset.archive.gz C:\ruta-segura\mongo-pre-replicaset.archive.gz
+docker exec db-nosql mongorestore --dryRun --gzip --archive=/tmp/mongo-pre-replicaset.archive.gz
+
+docker compose stop nginx-a modulo-c1 modulo-c2 modulo-c3
+docker stop db-nosql
+docker compose up -d --build modulo-c1 modulo-c2 modulo-c3
+$nginxA = docker compose ps --all -q nginx-a
+docker start $nginxA
+docker compose ps
+```
+
+La orden de Compose levanta únicamente C y sus dependencias Mongo; no migra ni
+reinicia PostgreSQL. Conserva detenido el contenedor `db-nosql` hasta verificar
+el Replica Set y no ejecutes `docker compose down -v`. Las auditorías existentes
+se mantienen en `mongo-data`; no se restauran sobre el volumen en uso.
+Después de verificar los tres miembros y conservar el respaldo, puedes retirar
+sólo el contenedor standalone obsoleto con `docker rm db-nosql`; no agregues
+`-v`, porque `mongo-data` ahora pertenece a `mongodb1`.
+
+### Estado, réplica y conmutación
+
+Consulta el estado autenticado del conjunto y cuenta las auditorías de cada
+nodo sin publicar credenciales:
+
+```powershell
+docker compose --profile mongo-tools run --rm --no-deps mongodb-admin --eval "printjson(rs.status())"
+docker compose --profile mongo-tools run --rm --no-deps mongodb-admin --member mongodb1 --eval "print(db.getSiblingDB('auditoria_db').historial_transacciones.countDocuments({}))"
+docker compose --profile mongo-tools run --rm --no-deps mongodb-admin --member mongodb2 --eval "print(db.getSiblingDB('auditoria_db').historial_transacciones.countDocuments({}))"
+docker compose --profile mongo-tools run --rm --no-deps mongodb-admin --member mongodb3 --eval "print(db.getSiblingDB('auditoria_db').historial_transacciones.countDocuments({}))"
+```
+
+El helper no muestra las URIs ni contraseñas; `--member` conecta directamente a
+un nodo para verificar que cada secondary recibió los datos. Ejecuta la prueba
+reproducible desde PowerShell para generar escrituras concurrentes, medir TPS y
+latencias p95/p99, detener al primario actual, verificar la elección, escribir
+de nuevo mediante A y esperar la reincorporación del nodo:
+
+```powershell
+.\infra\mongodb\test-replica-set.ps1 -Iterations 12
+```
+
+La prueba limpia únicamente las transacciones y auditorías que ella creó. La
+elección y la reconexión no implican cero errores durante la ventana de
+transición; la escritura se comprueba después de que ya existe un nuevo
+primario. NGINX no reintenta automáticamente POST. La recuperación de Saga ante
+un fallo parcial y la caída de PostgreSQL no forman parte de esta prueba.
+
+Los health checks de Docker verifican el estado local de los servicios, pero no
+son health checks activos de upstream integrados en NGINX Open Source. NGINX
+usa detección pasiva y puede devolver un error en la primera solicitud que
+encuentre un miembro caído. MongoDB elige automáticamente un nuevo primario;
+el driver Go descubre el cambio mediante la URI del Replica Set.
 
 ## Endpoint principal
 
@@ -309,9 +390,8 @@ enlace:
 5. Módulo A devuelve al cliente la respuesta combinada.
 
 Por eso Módulos B y C no necesitan estar publicados en `localhost`; son
-accesibles entre sí mediante la red interna de Docker. MongoDB sí publica el
-puerto `27017` para facilitar inspecciones locales, pero tampoco es necesario
-para probar el flujo desde Postman.
+accesibles mediante la red interna de Docker. MongoDB tampoco publica el
+puerto `27017`; para inspecciones usa el servicio administrativo interno.
 
 ### Prueba rápida con Postman
 
@@ -341,112 +421,63 @@ curl -i http://localhost:8080/health
 
 La respuesta incluye `instance_id` para identificar cuál A atendió la petición.
 
-## Alta disponibilidad de PostgreSQL 17
+## PostgreSQL 17 con Patroni
 
-El Compose configura tres nodos PostgreSQL administrados por Patroni, tres
-miembros etcd y dos HAProxy. Patroni coordina un primario y dos réplicas con
-streaming replication; HAProxy consulta `/primary` y solo envía conexiones al
-primario vigente. B se conecta al alias interno `postgres-proxy:5432`. No se
-publican directamente los puertos de los nodos PostgreSQL.
+El clúster activo consta de `patroni1`, `patroni2` y `patroni3`, con tres
+miembros etcd como DCS y dos HAProxy. HAProxy solo envía conexiones de escritura
+al nodo cuyo endpoint Patroni `/primary` responde correctamente. Módulo B usa
+el alias interno `postgres-proxy:5432`, compartido por los dos HAProxy.
 
-Arranca la arquitectura nueva sin activar el servicio legado:
+La política activa es replicación síncrona estricta con un standby síncrono y
+`synchronous_commit=on`. Un commit confirmado espera la escritura del standby;
+esto protege los datos confirmados, pero puede bloquear escrituras si no queda
+un standby síncrono disponible. Patroni administra esta política en su
+configuración dinámica de etcd; cambiar solo `bootstrap.dcs` en
+`infra/patroni/patroni.yml` no modifica un clúster ya inicializado.
 
-```bash
-docker compose up -d --build
-docker compose ps
-docker compose exec -T patroni1 patronictl -c /etc/patroni.yml list
-docker compose exec -T etcd1 etcdctl endpoint health --cluster
-```
+Módulo B usa `pool_pre_ping` y reintenta únicamente la apertura de conexiones
+durante aproximadamente 25 segundos. No reejecuta sentencias ni transacciones
+con resultado incierto. Durante una elección pueden producirse errores `502` o
+`503`; los POST no se reenvían automáticamente. Un cliente no debe repetir una
+operación hasta comprobar si fue confirmada.
 
-El clúster usa replicación síncrona estricta con un standby síncrono y
-`synchronous_commit=on`. Los commits confirmados esperan a que el standby
-síncrono confirme su escritura en disco. Esto prioriza la integridad frente a
-la disponibilidad: si no queda un standby síncrono elegible, las escrituras
-se bloquean. La replicación asíncrona reduce esa espera y permite escribir con
-mayor disponibilidad, pero puede perder transacciones confirmadas recientemente
-si el primario falla antes de que la réplica reciba el WAL. La política se
-administra en la configuración dinámica de Patroni (DCS); cambiar solo
-`bootstrap.dcs` en `patroni.yml` no modifica un clúster ya inicializado.
-Para priorizar disponibilidad y aceptar la posible pérdida de WAL aún no
-replicado, se puede cambiar explícitamente el clúster en ejecución a modo
-asíncrono:
+El corte desde `db-relacional` se completó con respaldo lógico verificado. Los
+conteos migrados y replicados en los tres nodos fueron: 4 `transacciones`, 3
+`pedidos` y 6 `seguimiento`. Se probó una creación y eliminación de transacción
+a través del gateway. El volumen legado `pg-data` se conserva sin cambios; el
+contenedor `db-relacional` está detenido bajo el perfil `legacy-migration` y no
+debe arrancarse junto con Patroni. El respaldo final y su checksum se conservan
+fuera del repositorio. Mantén ambos hasta cerrar la ventana de rollback.
 
-```bash
-docker compose exec patroni1 patronictl -c /etc/patroni.yml edit-config \
-  distributed-postgres --set synchronous_mode=false \
-  --set synchronous_mode_strict=false --force
-```
-
-Revisa el resultado con `patronictl list` y `patronictl show-config` antes de
-reanudar escrituras. Para volver a priorizar integridad, establece
-`synchronous_mode=true`, `synchronous_mode_strict=true` y
-`synchronous_node_count=1` en la configuración dinámica; no edites solo el
-archivo de bootstrap.
-
-El servicio legado `db-relacional` está en el perfil `legacy-migration` y
-conserva el volumen original `pg-data`. No se monta ese volumen en Patroni.
-Antes de migrar, deja de aceptar tráfico y crea un respaldo fuera del
-repositorio. El primer respaldo se puede tomar mientras la base sigue activa:
+Para comprobar estado y replicación:
 
 ```bash
-scripts/backup-postgres.sh /ruta-segura/transacciones-pre-migracion.dump
-scripts/verify-postgres-backup.sh /ruta-segura/transacciones-pre-migracion.dump
+docker exec "$(docker compose ps -q patroni1)" patronictl -c /etc/patroni.yml list
+docker compose exec -T patroni1 psql -U postgres -d transacciones \
+  -c "SELECT (SELECT count(*) FROM transacciones), (SELECT count(*) FROM pedidos), (SELECT count(*) FROM seguimiento);"
 ```
 
-El segundo comando restaura el dump en una instancia PostgreSQL 17 temporal y
-muestra los conteos de `transacciones`, `pedidos` y `seguimiento`. El primer
-comando también guarda un checksum SHA-256 `.sha256`; ambos comandos lo
-verifican. Conserva los dos archivos fuera del repositorio. Para el respaldo
-final, detén el ingreso de nuevas solicitudes y todas las instancias antiguas
-de A/B que aún puedan escribir en la base. Luego:
+En Windows PowerShell, consulta el estado de Patroni así:
 
-```bash
-scripts/backup-postgres.sh /ruta-segura/transacciones-final.dump
-scripts/verify-postgres-backup.sh /ruta-segura/transacciones-final.dump
-docker compose --profile legacy-migration stop db-relacional
-MIGRATION_MAINTENANCE=1 scripts/restore-postgres-patroni.sh \
-  /ruta-segura/transacciones-final.dump transacciones
-docker compose up -d --build
-docker compose ps
-docker compose exec -T patroni1 patronictl -c /etc/patroni.yml list
+```powershell
+$pg = docker compose ps -q patroni1
+docker exec $pg patronictl -c /etc/patroni.yml list
 ```
 
-La restauración se niega a continuar si falta el respaldo, la base destino ya
-existe, el servicio legado sigue corriendo o el clúster no tiene un primario y
-dos réplicas en streaming. Usa una base destino vacía; no borres tablas ni
-volúmenes para forzar la migración. Después valida `/api/salud`, crea y consulta
-una transacción y compara los conteos. Conserva `pg-data` y los dos respaldos
-hasta cerrar la ventana de rollback. Si ya hubo escrituras en Patroni, volver
-a arrancar PostgreSQL legado por sí solo perdería esas escrituras; primero se
-debe planificar su reconciliación.
-
-El failover de prueba genera solicitudes nuevas de prueba (no las reintenta
-automáticamente) mientras detiene el primario actual, mide cuándo la nueva
-conexión de escritura por HAProxy vuelve a funcionar y reinicia el nodo
-anterior. Ejecútalo en una ventana sin otras escrituras para que la comparación
-de conteos sea concluyente:
+La prueba de failover genera solicitudes POST y puede producir resultados
+inciertos durante la elección; ejecútala en una ventana sin otro tráfico de
+escritura y no reintentes manualmente las solicitudes que fallen:
 
 ```bash
 scripts/test-postgres-failover.sh
-docker compose exec -T patroni1 patronictl -c /etc/patroni.yml list
 ```
 
-Durante el cambio de primario, conexiones existentes pueden interrumpirse.
-Módulo B reintenta la apertura de conexión durante un máximo aproximado de
-25 segundos y usa `pool_pre_ping` para descartar conexiones obsoletas; no
-repite operaciones SQL ni transacciones cuyo resultado sea incierto. Una
-operación que ya estaba en curso cuando se perdió el primario puede devolver
-`503` aunque la nueva conexión se recupere dentro de esa ventana; el gateway A
-puede exponerlo como `502`. El script informa los estados de las solicitudes y
-compara el delta de filas con las respuestas exitosas. No reenvíes ciegamente
-una solicitud de escritura sin comprobar si se confirmó.
-
-Los tres miembros etcd y los tres nodos PostgreSQL tienen volúmenes separados,
-pero se ejecutan en el mismo host/daemon Docker. Perder ese host sigue siendo
-un punto único de falla. etcd requiere dos de sus tres miembros para mantener
-el quórum. Las dos instancias HAProxy evitan un único contenedor proxy, pero
-no solucionan la pérdida del host; NGINX y MongoDB tampoco forman clústeres de
-alta disponibilidad en esta etapa.
+La caída probada eligió `patroni3` después de detener `patroni1`; ambos HAProxy
+volvieron a enrutar escrituras y el nodo anterior se reincorporó como réplica.
+Se observaron desconexiones transitorias durante la elección, por lo que no se
+garantiza cero errores HTTP. Esta arquitectura tolera fallas de contenedor, pero
+los nodos PostgreSQL, etcd y HAProxy comparten el mismo host Docker: la caída
+del host sigue siendo un punto único de falla.
 
 ## Verificación de persistencia y salud
 
@@ -512,8 +543,10 @@ recrear las réplicas.
 
 Este proyecto usa redes separadas para aplicación, bases y coordinación:
 
-- `distributed-network`: módulos A, B y C, NGINX, MongoDB y el alias interno
+- `distributed-network`: módulos A, B y C, NGINX y el alias interno
   `postgres-proxy`.
+- `mongodb-net`: miembros MongoDB, administración interna y Módulo C; es una
+  red `internal` sin publicación de puertos.
 - `patroni-dcs-net`: comunicación privada de los nodos Patroni con etcd.
 - `patroni-postgres-net`: replicación PostgreSQL y conexión a HAProxy.
 - `db-relacional-admin-net`: administración de PostgreSQL; no se publica
@@ -523,9 +556,9 @@ Este proyecto usa redes separadas para aplicación, bases y coordinación:
 Los puertos `expose` son internos. NGINX A publica `127.0.0.1:8080`; B y C de
 aplicación y sus balanceadores son internos. HAProxy publica puertos locales
 dinámicos en `127.0.0.1` para administración opcional; consulta el puerto con
-`docker compose port haproxy-postgres1 5432`. El PostgreSQL legado también
-conserva su publicación dinámica cuando se activa su perfil. MongoDB conserva
-su publicación existente en `27017`. `depends_on` espera los estados
+`docker compose port haproxy-postgres1 5432`. La publicación local de
+PostgreSQL se conserva para su etapa correspondiente; MongoDB no publica
+`27017`. `depends_on` espera los estados
 saludables iniciales; los `healthcheck` de Docker no son health checks activos
 de upstream en NGINX.
 
@@ -537,10 +570,10 @@ de esa conexión TCP; no se está usando el `docker.sock` del host. Montar
 `/var/run/docker.sock` no es necesario para este proyecto y daría permisos muy
 amplios al contenedor.
 
-Los volúmenes `pg-data`, `patroni1-data`–`patroni3-data`,
-`etcd1-data`–`etcd3-data` y `mongo-data` mantienen sus respectivos datos
-aunque se recreen los contenedores. `docker compose down -v` elimina también
-esos volúmenes y, por tanto, los datos.
+Los volúmenes PostgreSQL y etcd se conservan para la migración futura.
+`mongo-data`, `mongo2-data`, `mongo3-data` y los volúmenes Docker privados de
+credenciales/claves persisten aunque se recreen contenedores. `docker compose
+down -v` elimina esos datos y no debe usarse.
 
 ## Visualizar las bases de datos
 
@@ -563,17 +596,14 @@ Una vez conectado, las tablas principales son `transacciones`, `pedidos` y
 
 ### MongoDB
 
-MongoDB publica `27017`, por lo que se puede usar MongoDB Compass u otra
-interfaz compatible desde el host con:
+MongoDB no publica `27017` en el host. Consulta estado y datos usando el
+servicio administrativo, que lee la URI root desde el volumen privado y no
+imprime credenciales:
 
-```text
-mongodb://localhost:27017
+```powershell
+docker compose --profile mongo-tools run --rm --no-deps mongodb-admin --eval "printjson(rs.status())"
+docker compose --profile mongo-tools run --rm --no-deps mongodb-admin --eval "print(db.getSiblingDB('auditoria_db').historial_transacciones.countDocuments({}))"
 ```
-
-Selecciona la base `auditoria_db` y la colección
-`historial_transacciones`. También se puede consultar desde el contenedor con
-`mongosh`; no es obligatorio instalar un administrador adicional para que el
-sistema funcione, pero Compass es la opción gráfica equivalente a pgAdmin.
 
 
 

@@ -13,7 +13,8 @@ ENV PATH="/opt/patroni/bin:${PATH}"
 COPY patroni.yml /etc/patroni.yml
 
 COPY patroni-entrypoint.sh /usr/local/bin/patroni-entrypoint.sh
-RUN chmod 755 /usr/local/bin/patroni-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/patroni-entrypoint.sh \
+    && chmod 755 /usr/local/bin/patroni-entrypoint.sh
 
 ENTRYPOINT ["/usr/local/bin/patroni-entrypoint.sh"]
 CMD ["patroni", "/etc/patroni.yml"]
