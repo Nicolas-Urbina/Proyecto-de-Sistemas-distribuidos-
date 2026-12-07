@@ -5,7 +5,8 @@
 El archivo [`docker-compose.yml`](./docker-compose.yml) se encuentra en la raíz
 del repositorio porque coordina todos los servicios del proyecto:
 
-- **Módulo A**: gateway HTTP, expuesto en `http://localhost:8080`.
+- **Módulo A**: gateway HTTP, publicado en un puerto local dinámico para poder
+  escalar sus instancias sin conflictos.
 - **Módulo B**: servicio de transacciones, disponible únicamente dentro de la
   red de Docker en el puerto `5000`.
 - **Módulo C**: servicio de auditoría, disponible únicamente dentro de la red
@@ -17,13 +18,25 @@ Desde la raíz del repositorio:
 
 ```bash
 cp .env.example .env
-docker compose up --build
+docker compose up -d --build --scale modulo-a=3 --scale modulo-b=3 --scale modulo-c=3
 ```
 
 El archivo `.env` es necesario para configurar PostgreSQL. No lo subas al
-repositorio: puede contener credenciales reales.
+repositorio: puede contener credenciales reales. Las tres instancias de cada
+módulo se comunican mediante DNS de Compose (`modulo-b` y `modulo-c`). Para
+acceder al Módulo A y a PostgreSQL desde el host, consulta los puertos
+asignados:
 
-Para comprobar el estado de los servicios:
+```bash
+docker compose ps
+```
+
+En los ejemplos HTTP siguientes, sustituye `<PUERTO_A>` por uno de los puertos
+asignados a A que aparecen en la columna `PORTS`.
+
+Cada puerto publicado de A apunta al puerto interno `8080`. Los endpoints
+`/health` de los tres módulos informan el estado y el hostname de su contenedor.
+Para comprobar el estado y los logs:
 
 ```bash
 docker compose ps
@@ -36,11 +49,7 @@ Para detener los servicios:
 docker compose down
 ```
 
-Para detenerlos y eliminar también los datos persistidos de MongoDB:
-
-```bash
-docker compose down -v
-```
+Este comando conserva los volúmenes de PostgreSQL y MongoDB.
 
 ## Endpoint principal
 
@@ -50,7 +59,7 @@ El gateway también permite registrar un pedido mediante el flujo completo
 Módulo A → Módulo B → Módulo C:
 
 ```http
-POST http://localhost:8080/api/pedidos
+POST http://localhost:<PUERTO_A>/api/pedidos
 Content-Type: application/json
 ```
 
@@ -71,7 +80,7 @@ el identificador del pedido, su estado y la auditoría asociada.
 ### Consultar pedidos
 
 ```http
-GET http://localhost:8080/api/pedidos
+GET http://localhost:<PUERTO_A>/api/pedidos
 ```
 
 Módulo A reenvía esta solicitud a `GET /pedidos` del Módulo B y devuelve su
@@ -95,7 +104,7 @@ que debe implementar B es:
 ### Asignar repartidor
 
 ```http
-POST http://localhost:8080/api/entregas/asignar
+POST http://localhost:<PUERTO_A>/api/entregas/asignar
 Content-Type: application/json
 ```
 
@@ -129,7 +138,7 @@ Para cambiar las rutas internas sin modificar A, se pueden configurar
 ### Actualizar estado de entrega
 
 ```http
-PATCH http://localhost:8080/api/entregas/{pedido_id}/estado
+PATCH http://localhost:<PUERTO_A>/api/entregas/{pedido_id}/estado
 Content-Type: application/json
 ```
 
@@ -159,7 +168,7 @@ validar las transiciones.
 ### Consultar seguimiento
 
 ```http
-GET http://localhost:8080/api/entregas/{pedido_id}
+GET http://localhost:<PUERTO_A>/api/entregas/{pedido_id}
 ```
 
 A reenvía la solicitud a `GET /pedidos/{pedido_id}/seguimiento` de B y devuelve
@@ -187,7 +196,7 @@ su respuesta JSON sin conocer cómo se almacena el historial. B puede responder:
 El gateway recibe transacciones mediante:
 
 ```http
-POST http://localhost:8080/api/transacciones
+POST http://localhost:<PUERTO_A>/api/transacciones
 Content-Type: application/json
 ```
 
@@ -227,7 +236,7 @@ para probar el flujo desde Postman.
 Configura:
 
 - Método: `POST`
-- URL: `http://localhost:8080/api/transacciones`
+- URL: `http://localhost:<PUERTO_A>/api/transacciones`
 - Header: `Content-Type: application/json`
 - Body → raw → JSON:
 
@@ -245,7 +254,8 @@ Una operación correcta devuelve `201` e incluye `transaccion` y `auditoria`.
 También puedes comprobar dependencias directamente desde el gateway:
 
 ```bash
-curl -i http://localhost:8080/api/transacciones
+A_PORT=$(docker compose port --index 1 modulo-a 8080 | cut -d: -f2)
+curl -i "http://127.0.0.1:${A_PORT}/api/transacciones"
 ```
 
 Ese `GET` normalmente devolverá `404`, pero confirma que el gateway está
@@ -257,7 +267,7 @@ El gateway expone endpoints para comprobar las bases sin conectarse directamente
 desde Postman a los contenedores internos:
 
 ```http
-GET http://localhost:8080/api/salud
+GET http://localhost:<PUERTO_A>/api/salud
 ```
 
 Devuelve `200` solamente cuando PostgreSQL y MongoDB responden. Si alguna base
@@ -266,9 +276,9 @@ no está disponible devuelve `503`, indicando cuál dependencia falló.
 Para comprobar los datos guardados:
 
 ```http
-GET http://localhost:8080/api/pedidos
-GET http://localhost:8080/api/auditoria
-GET http://localhost:8080/api/entregas/{pedido_id}
+GET http://localhost:<PUERTO_A>/api/pedidos
+GET http://localhost:<PUERTO_A>/api/auditoria
+GET http://localhost:<PUERTO_A>/api/entregas/{pedido_id}
 ```
 
 `/api/pedidos` consulta PostgreSQL, `/api/auditoria` consulta la colección
@@ -279,7 +289,7 @@ memoria si la base correspondiente está caída.
 Para eliminar una transacción/pedido y sus auditorías asociadas:
 
 ```http
-DELETE http://localhost:8080/api/transacciones/{transaccion_id}
+DELETE http://localhost:<PUERTO_A>/api/transacciones/{transaccion_id}
 ```
 
 El gateway coordina `DELETE /transacciones/{transaccion_id}` en B y
@@ -338,14 +348,15 @@ por tanto, los datos.
 
 ### PostgreSQL con pgAdmin
 
-PostgreSQL no publica un puerto al host, así que hay dos alternativas:
+PostgreSQL publica `5432` dentro de Docker y un puerto local dinámico ligado a
+`127.0.0.1` para evitar conflictos con servicios ya instalados en el host:
 
 1. Ejecutar pgAdmin como otro contenedor conectado a `db-relacional-net`; usar
    como servidor `db-relacional`, puerto `5432`, base `${DB_NAME}`, usuario
    `${DB_USER}` y contraseña `${DB_PASSWORD}`.
-2. Para usar un pgAdmin instalado en el host, publicar temporalmente
-   `5432:5432` en `db-relacional` y conectarse a `localhost:5432`. No se
-   recomienda dejar ese puerto público en un entorno real.
+2. Para usar un pgAdmin instalado en el host, consultar el puerto publicado de
+   `db-relacional` con `docker compose ps` y conectarse a `127.0.0.1` en ese
+   puerto.
 
 Una vez conectado, las tablas principales son `transacciones`, `pedidos` y
 `seguimiento`.

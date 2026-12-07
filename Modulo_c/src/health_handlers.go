@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"time"
 )
 
@@ -26,16 +27,31 @@ func manejarRaiz(respuesta http.ResponseWriter, peticion *http.Request) {
 func manejarEstadoServidor(respuesta http.ResponseWriter, peticion *http.Request) {
 	respuesta.Header().Set("Content-Type", "application/json")
 	respuesta.Header().Set("Access-Control-Allow-Origin", "*")
+	identificadorInstancia, errorHostname := os.Hostname()
+	if errorHostname != nil {
+		http.Error(respuesta, `{"error":"No se pudo obtener el identificador de instancia"}`, http.StatusInternalServerError)
+		return
+	}
 	if clienteMongo == nil {
-		http.Error(respuesta, `{"error":"MongoDB no disponible"}`, http.StatusServiceUnavailable)
+		respuesta.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(respuesta).Encode(map[string]string{
+			"estado":      "degradado",
+			"instance_id": identificadorInstancia,
+		})
 		return
 	}
 	contexto, cancelar := context.WithTimeout(peticion.Context(), 2*time.Second)
 	defer cancelar()
 	if err := clienteMongo.Ping(contexto, nil); err != nil {
-		http.Error(respuesta, `{"error":"MongoDB no disponible"}`, http.StatusServiceUnavailable)
+		respuesta.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(respuesta).Encode(map[string]string{
+			"estado":      "degradado",
+			"instance_id": identificadorInstancia,
+		})
 		return
 	}
-	respuesta.WriteHeader(http.StatusOK)
-	respuesta.Write([]byte(`{"mensaje": "El servidor Modulo C (Go) esta activo", "estado": "exitoso"}`))
+	json.NewEncoder(respuesta).Encode(map[string]string{
+		"estado":      "ok",
+		"instance_id": identificadorInstancia,
+	})
 }

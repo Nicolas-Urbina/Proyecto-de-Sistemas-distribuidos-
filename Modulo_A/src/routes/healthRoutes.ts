@@ -1,7 +1,15 @@
 import { Router, Request, Response } from 'express';
+import { hostname } from 'node:os';
 import { MODULO_B_URL, MODULO_C_URL } from '../config';
 
 const router = Router();
+
+router.get('/health', (_req: Request, res: Response) => {
+  return res.status(200).json({
+    estado: 'ok',
+    instance_id: hostname()
+  });
+});
 
 router.get('/api/salud', async (_req: Request, res: Response) => {
   const [postgres, mongo] = await Promise.all([

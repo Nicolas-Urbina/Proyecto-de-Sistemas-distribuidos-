@@ -3,9 +3,9 @@ services:
     build:
       context: ./Modulo_A
       dockerfile: Dockerfile
-    container_name: modulo-a
     ports:
-      - "8080:8080"
+      - target: 8080
+        host_ip: 127.0.0.1
     environment:
       PORT: "8080"
       MODULO_B_URL: http://modulo-b:5000/transacciones/
@@ -23,12 +23,21 @@ services:
     networks:
       - distributed-network
     restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8080/health').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
   modulo-b:
     build:
       context: ./Modulo_B
       dockerfile: Dockerfile
-    container_name: modulo-b
     expose:
       - "5000"
     environment:
@@ -47,7 +56,7 @@ services:
         - -c
         - |
           import urllib.request
-          urllib.request.urlopen("http://localhost:5000/bd/listo", timeout=3)
+          urllib.request.urlopen("http://localhost:5000/health", timeout=3)
       interval: 10s
       timeout: 5s
       retries: 5
@@ -57,7 +66,6 @@ services:
     build:
       context: ./Modulo_c
       dockerfile: Dockerfile
-    container_name: modulo-c
     expose:
       - "6001"
     environment:
@@ -100,7 +108,8 @@ services:
       - db-relacional-net
       - db-relacional-admin-net
     ports:
-      - "127.0.0.1:5432:5432"
+      - target: 5432
+        host_ip: 127.0.0.1
 
   db-nosql:
     image: mongo:7
