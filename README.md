@@ -341,6 +341,113 @@ curl -i http://localhost:8080/health
 
 La respuesta incluye `instance_id` para identificar cuál A atendió la petición.
 
+## Alta disponibilidad de PostgreSQL 17
+
+El Compose configura tres nodos PostgreSQL administrados por Patroni, tres
+miembros etcd y dos HAProxy. Patroni coordina un primario y dos réplicas con
+streaming replication; HAProxy consulta `/primary` y solo envía conexiones al
+primario vigente. B se conecta al alias interno `postgres-proxy:5432`. No se
+publican directamente los puertos de los nodos PostgreSQL.
+
+Arranca la arquitectura nueva sin activar el servicio legado:
+
+```bash
+docker compose up -d --build
+docker compose ps
+docker compose exec -T patroni1 patronictl -c /etc/patroni.yml list
+docker compose exec -T etcd1 etcdctl endpoint health --cluster
+```
+
+El clúster usa replicación síncrona estricta con un standby síncrono y
+`synchronous_commit=on`. Los commits confirmados esperan a que el standby
+síncrono confirme su escritura en disco. Esto prioriza la integridad frente a
+la disponibilidad: si no queda un standby síncrono elegible, las escrituras
+se bloquean. La replicación asíncrona reduce esa espera y permite escribir con
+mayor disponibilidad, pero puede perder transacciones confirmadas recientemente
+si el primario falla antes de que la réplica reciba el WAL. La política se
+administra en la configuración dinámica de Patroni (DCS); cambiar solo
+`bootstrap.dcs` en `patroni.yml` no modifica un clúster ya inicializado.
+Para priorizar disponibilidad y aceptar la posible pérdida de WAL aún no
+replicado, se puede cambiar explícitamente el clúster en ejecución a modo
+asíncrono:
+
+```bash
+docker compose exec patroni1 patronictl -c /etc/patroni.yml edit-config \
+  distributed-postgres --set synchronous_mode=false \
+  --set synchronous_mode_strict=false --force
+```
+
+Revisa el resultado con `patronictl list` y `patronictl show-config` antes de
+reanudar escrituras. Para volver a priorizar integridad, establece
+`synchronous_mode=true`, `synchronous_mode_strict=true` y
+`synchronous_node_count=1` en la configuración dinámica; no edites solo el
+archivo de bootstrap.
+
+El servicio legado `db-relacional` está en el perfil `legacy-migration` y
+conserva el volumen original `pg-data`. No se monta ese volumen en Patroni.
+Antes de migrar, deja de aceptar tráfico y crea un respaldo fuera del
+repositorio. El primer respaldo se puede tomar mientras la base sigue activa:
+
+```bash
+scripts/backup-postgres.sh /ruta-segura/transacciones-pre-migracion.dump
+scripts/verify-postgres-backup.sh /ruta-segura/transacciones-pre-migracion.dump
+```
+
+El segundo comando restaura el dump en una instancia PostgreSQL 17 temporal y
+muestra los conteos de `transacciones`, `pedidos` y `seguimiento`. El primer
+comando también guarda un checksum SHA-256 `.sha256`; ambos comandos lo
+verifican. Conserva los dos archivos fuera del repositorio. Para el respaldo
+final, detén el ingreso de nuevas solicitudes y todas las instancias antiguas
+de A/B que aún puedan escribir en la base. Luego:
+
+```bash
+scripts/backup-postgres.sh /ruta-segura/transacciones-final.dump
+scripts/verify-postgres-backup.sh /ruta-segura/transacciones-final.dump
+docker compose --profile legacy-migration stop db-relacional
+MIGRATION_MAINTENANCE=1 scripts/restore-postgres-patroni.sh \
+  /ruta-segura/transacciones-final.dump transacciones
+docker compose up -d --build
+docker compose ps
+docker compose exec -T patroni1 patronictl -c /etc/patroni.yml list
+```
+
+La restauración se niega a continuar si falta el respaldo, la base destino ya
+existe, el servicio legado sigue corriendo o el clúster no tiene un primario y
+dos réplicas en streaming. Usa una base destino vacía; no borres tablas ni
+volúmenes para forzar la migración. Después valida `/api/salud`, crea y consulta
+una transacción y compara los conteos. Conserva `pg-data` y los dos respaldos
+hasta cerrar la ventana de rollback. Si ya hubo escrituras en Patroni, volver
+a arrancar PostgreSQL legado por sí solo perdería esas escrituras; primero se
+debe planificar su reconciliación.
+
+El failover de prueba genera solicitudes nuevas de prueba (no las reintenta
+automáticamente) mientras detiene el primario actual, mide cuándo la nueva
+conexión de escritura por HAProxy vuelve a funcionar y reinicia el nodo
+anterior. Ejecútalo en una ventana sin otras escrituras para que la comparación
+de conteos sea concluyente:
+
+```bash
+scripts/test-postgres-failover.sh
+docker compose exec -T patroni1 patronictl -c /etc/patroni.yml list
+```
+
+Durante el cambio de primario, conexiones existentes pueden interrumpirse.
+Módulo B reintenta la apertura de conexión durante un máximo aproximado de
+25 segundos y usa `pool_pre_ping` para descartar conexiones obsoletas; no
+repite operaciones SQL ni transacciones cuyo resultado sea incierto. Una
+operación que ya estaba en curso cuando se perdió el primario puede devolver
+`503` aunque la nueva conexión se recupere dentro de esa ventana; el gateway A
+puede exponerlo como `502`. El script informa los estados de las solicitudes y
+compara el delta de filas con las respuestas exitosas. No reenvíes ciegamente
+una solicitud de escritura sin comprobar si se confirmó.
+
+Los tres miembros etcd y los tres nodos PostgreSQL tienen volúmenes separados,
+pero se ejecutan en el mismo host/daemon Docker. Perder ese host sigue siendo
+un punto único de falla. etcd requiere dos de sus tres miembros para mantener
+el quórum. Las dos instancias HAProxy evitan un único contenedor proxy, pero
+no solucionan la pérdida del host; NGINX y MongoDB tampoco forman clústeres de
+alta disponibilidad en esta etapa.
+
 ## Verificación de persistencia y salud
 
 El gateway expone endpoints para comprobar las bases sin conectarse directamente
@@ -403,15 +510,22 @@ entre contenedores, porque allí significa “este mismo contenedor”. El DNS
 embebido de Docker y la opción NGINX `resolve` permiten actualizar las IP al
 recrear las réplicas.
 
-Este proyecto usa dos redes:
+Este proyecto usa redes separadas para aplicación, bases y coordinación:
 
-- `distributed-network`: módulos A, B y C, tres NGINX y MongoDB.
-- `db-relacional-net`: comunicación privada entre B y PostgreSQL.
-- `db-relacional-admin-net`: conexión administrativa a PostgreSQL.
+- `distributed-network`: módulos A, B y C, NGINX, MongoDB y el alias interno
+  `postgres-proxy`.
+- `patroni-dcs-net`: comunicación privada de los nodos Patroni con etcd.
+- `patroni-postgres-net`: replicación PostgreSQL y conexión a HAProxy.
+- `db-relacional-admin-net`: administración de PostgreSQL; no se publica
+  directamente ningún nodo Patroni.
+- `db-relacional-net`: red conservada para el servicio PostgreSQL legado.
 
 Los puertos `expose` son internos. NGINX A publica `127.0.0.1:8080`; B y C de
-aplicación y sus balanceadores son internos. Se conservan las publicaciones
-preexistentes de PostgreSQL y MongoDB. `depends_on` espera los estados
+aplicación y sus balanceadores son internos. HAProxy publica puertos locales
+dinámicos en `127.0.0.1` para administración opcional; consulta el puerto con
+`docker compose port haproxy-postgres1 5432`. El PostgreSQL legado también
+conserva su publicación dinámica cuando se activa su perfil. MongoDB conserva
+su publicación existente en `27017`. `depends_on` espera los estados
 saludables iniciales; los `healthcheck` de Docker no son health checks activos
 de upstream en NGINX.
 
@@ -423,23 +537,26 @@ de esa conexión TCP; no se está usando el `docker.sock` del host. Montar
 `/var/run/docker.sock` no es necesario para este proyecto y daría permisos muy
 amplios al contenedor.
 
-Los volúmenes `pg-data` y `mongo-data` mantienen los datos aunque se recreen
-los contenedores. `docker compose down -v` elimina también esos volúmenes y,
-por tanto, los datos.
+Los volúmenes `pg-data`, `patroni1-data`–`patroni3-data`,
+`etcd1-data`–`etcd3-data` y `mongo-data` mantienen sus respectivos datos
+aunque se recreen los contenedores. `docker compose down -v` elimina también
+esos volúmenes y, por tanto, los datos.
 
 ## Visualizar las bases de datos
 
 ### PostgreSQL con pgAdmin
 
-PostgreSQL publica `5432` dentro de Docker y un puerto local dinámico ligado a
-`127.0.0.1` para evitar conflictos con servicios ya instalados en el host:
+El acceso administrativo del host al clúster PostgreSQL usa un puerto local
+dinámico de HAProxy ligado a `127.0.0.1`, no una conexión directa a un nodo:
 
-1. Ejecutar pgAdmin como otro contenedor conectado a `db-relacional-net`; usar
-   como servidor `db-relacional`, puerto `5432`, base `${DB_NAME}`, usuario
-   `${DB_USER}` y contraseña `${DB_PASSWORD}`.
-2. Para usar un pgAdmin instalado en el host, consultar el puerto publicado de
-   `db-relacional` con `docker compose ps` y conectarse a `127.0.0.1` en ese
-   puerto.
+1. Para pgAdmin en el host, consultar el puerto con
+   `docker compose port haproxy-postgres1 5432` y conectarse a `127.0.0.1` en
+   ese puerto, base `${DB_NAME}`, usuario `${DB_USER}` y contraseña
+   `${DB_PASSWORD}`.
+2. Para pgAdmin en un contenedor, conectarlo a `patroni-postgres-net` y usar
+   `haproxy-postgres1:5432`.
+3. El servicio legado solo se activa explícitamente con el perfil
+   `legacy-migration`; no lo arranques como destino normal después del corte.
 
 Una vez conectado, las tablas principales son `transacciones`, `pedidos` y
 `seguimiento`.

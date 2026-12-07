@@ -39,13 +39,14 @@ x-modulo-b: &modulo-b
   expose:
     - "5000"
   environment:
-    DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@db-relacional:5432/${DB_NAME}
+    DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@postgres-proxy:5432/${DB_NAME}
   depends_on:
-    db-relacional:
+    haproxy-postgres1:
+      condition: service_healthy
+    haproxy-postgres2:
       condition: service_healthy
   networks:
     - distributed-network
-    - db-relacional-net
   restart: unless-stopped
   healthcheck:
     test:
@@ -87,6 +88,91 @@ x-modulo-c: &modulo-c
     timeout: 5s
     retries: 5
     start_period: 10s
+
+x-etcd: &etcd
+  image: quay.io/coreos/etcd:v3.5.21
+  environment:
+    ETCDCTL_API: "3"
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "etcdctl", "--endpoints=http://127.0.0.1:2379", "endpoint", "health"]
+    interval: 5s
+    timeout: 5s
+    retries: 12
+    start_period: 15s
+  networks:
+    - patroni-dcs-net
+
+x-patroni: &patroni
+  build:
+    context: ./infra/patroni
+    dockerfile: Dockerfile
+  expose:
+    - "5432"
+    - "8008"
+  environment:
+    PATRONI_SCOPE: distributed-postgres
+    PATRONI_SUPERUSER_USERNAME: ${DB_USER}
+    PATRONI_SUPERUSER_PASSWORD: ${DB_PASSWORD}
+    PATRONI_REPLICATION_USERNAME: ${PATRONI_REPLICATION_USER:-replicator}
+    PATRONI_REPLICATION_PASSWORD: ${PATRONI_REPLICATION_PASSWORD:-${DB_PASSWORD}}
+    PATRONI_REWIND_USERNAME: ${PATRONI_REWIND_USER:-rewind}
+    PATRONI_REWIND_PASSWORD: ${PATRONI_REWIND_PASSWORD:-${DB_PASSWORD}}
+    DB_NAME: ${DB_NAME}
+  depends_on:
+    etcd1:
+      condition: service_healthy
+    etcd2:
+      condition: service_healthy
+    etcd3:
+      condition: service_healthy
+  restart: unless-stopped
+  healthcheck:
+    test:
+      - CMD
+      - python3
+      - -c
+      - |
+        import urllib.request
+        urllib.request.urlopen("http://127.0.0.1:8008/health", timeout=3)
+    interval: 5s
+    timeout: 5s
+    retries: 12
+    start_period: 20s
+  networks:
+    - patroni-dcs-net
+    - patroni-postgres-net
+    - db-relacional-admin-net
+
+x-postgres-proxy: &postgres-proxy
+  image: haproxy:3.2-alpine
+  expose:
+    - "5432"
+    - "8404"
+  ports:
+    - target: 5432
+      host_ip: 127.0.0.1
+  volumes:
+    - ./infra/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+  depends_on:
+    patroni1:
+      condition: service_healthy
+    patroni2:
+      condition: service_healthy
+    patroni3:
+      condition: service_healthy
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8404/health >/dev/null"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+    start_period: 5s
+  networks:
+    distributed-network:
+      aliases:
+        - postgres-proxy
+    patroni-postgres-net:
 
 services:
   modulo-a1:
@@ -192,6 +278,8 @@ services:
       start_period: 5s
 
   db-relacional:
+    profiles:
+      - legacy-migration
     image: postgres:17
     environment:
       POSTGRES_USER: ${DB_USER}
@@ -211,6 +299,118 @@ services:
     ports:
       - target: 5432
         host_ip: 127.0.0.1
+    restart: "no"
+
+  etcd1:
+    <<: *etcd
+    hostname: etcd1
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd1
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd1:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd1:2380
+      - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=distributed-postgres-v1
+    volumes:
+      - etcd1-data:/etcd-data
+
+  etcd2:
+    <<: *etcd
+    hostname: etcd2
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd2
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd2:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd2:2380
+      - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=distributed-postgres-v1
+    volumes:
+      - etcd2-data:/etcd-data
+
+  etcd3:
+    <<: *etcd
+    hostname: etcd3
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd3
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd3:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd3:2380
+      - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=distributed-postgres-v1
+    volumes:
+      - etcd3-data:/etcd-data
+
+  patroni1:
+    <<: *patroni
+    hostname: patroni1
+    environment:
+      PATRONI_SCOPE: distributed-postgres
+      PATRONI_NAME: patroni1
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: patroni1:5432
+      PATRONI_RESTAPI_CONNECT_ADDRESS: patroni1:8008
+      PATRONI_SUPERUSER_USERNAME: ${DB_USER}
+      PATRONI_SUPERUSER_PASSWORD: ${DB_PASSWORD}
+      PATRONI_REPLICATION_USERNAME: ${PATRONI_REPLICATION_USER:-replicator}
+      PATRONI_REPLICATION_PASSWORD: ${PATRONI_REPLICATION_PASSWORD:-${DB_PASSWORD}}
+      PATRONI_REWIND_USERNAME: ${PATRONI_REWIND_USER:-rewind}
+      PATRONI_REWIND_PASSWORD: ${PATRONI_REWIND_PASSWORD:-${DB_PASSWORD}}
+      DB_NAME: ${DB_NAME}
+    volumes:
+      - patroni1-data:/var/lib/postgresql/data
+
+  patroni2:
+    <<: *patroni
+    hostname: patroni2
+    environment:
+      PATRONI_SCOPE: distributed-postgres
+      PATRONI_NAME: patroni2
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: patroni2:5432
+      PATRONI_RESTAPI_CONNECT_ADDRESS: patroni2:8008
+      PATRONI_SUPERUSER_USERNAME: ${DB_USER}
+      PATRONI_SUPERUSER_PASSWORD: ${DB_PASSWORD}
+      PATRONI_REPLICATION_USERNAME: ${PATRONI_REPLICATION_USER:-replicator}
+      PATRONI_REPLICATION_PASSWORD: ${PATRONI_REPLICATION_PASSWORD:-${DB_PASSWORD}}
+      PATRONI_REWIND_USERNAME: ${PATRONI_REWIND_USER:-rewind}
+      PATRONI_REWIND_PASSWORD: ${PATRONI_REWIND_PASSWORD:-${DB_PASSWORD}}
+      DB_NAME: ${DB_NAME}
+    volumes:
+      - patroni2-data:/var/lib/postgresql/data
+
+  patroni3:
+    <<: *patroni
+    hostname: patroni3
+    environment:
+      PATRONI_SCOPE: distributed-postgres
+      PATRONI_NAME: patroni3
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: patroni3:5432
+      PATRONI_RESTAPI_CONNECT_ADDRESS: patroni3:8008
+      PATRONI_SUPERUSER_USERNAME: ${DB_USER}
+      PATRONI_SUPERUSER_PASSWORD: ${DB_PASSWORD}
+      PATRONI_REPLICATION_USERNAME: ${PATRONI_REPLICATION_USER:-replicator}
+      PATRONI_REPLICATION_PASSWORD: ${PATRONI_REPLICATION_PASSWORD:-${DB_PASSWORD}}
+      PATRONI_REWIND_USERNAME: ${PATRONI_REWIND_USER:-rewind}
+      PATRONI_REWIND_PASSWORD: ${PATRONI_REWIND_PASSWORD:-${DB_PASSWORD}}
+      DB_NAME: ${DB_NAME}
+    volumes:
+      - patroni3-data:/var/lib/postgresql/data
+
+  haproxy-postgres1:
+    <<: *postgres-proxy
+
+  haproxy-postgres2:
+    <<: *postgres-proxy
 
   db-nosql:
     image: mongo:7
@@ -244,7 +444,19 @@ networks:
     internal: true
   db-relacional-admin-net:
     driver: bridge
+  patroni-dcs-net:
+    driver: bridge
+    internal: true
+  patroni-postgres-net:
+    driver: bridge
+    internal: true
 
 volumes:
   mongo-data:
   pg-data:
+  etcd1-data:
+  etcd2-data:
+  etcd3-data:
+  patroni1-data:
+  patroni2-data:
+  patroni3-data:
