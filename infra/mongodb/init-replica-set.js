@@ -1,5 +1,9 @@
 const replicaSetName = process.env.MONGO_REPLICA_SET || "rs0";
 const databaseName = process.env.MONGO_DB || "auditoria_db";
+const memberHosts = (process.env.MONGO_MEMBERS || "mongodb1,mongodb2,mongodb3")
+  .split(",")
+  .map((host) => host.trim())
+  .filter(Boolean);
 const rootUsername = process.env.MONGO_ROOT_USERNAME;
 const rootPassword = process.env.MONGO_ROOT_PASSWORD;
 const appUsername = process.env.MONGO_APP_USERNAME;
@@ -7,6 +11,9 @@ const appPassword = process.env.MONGO_APP_PASSWORD;
 
 if (!rootUsername || !rootPassword || !appUsername || !appPassword) {
   throw new Error("MongoDB bootstrap credentials are missing.");
+}
+if (memberHosts.length !== 3) {
+  throw new Error("MongoDB replica set bootstrap requires exactly three member hosts.");
 }
 
 const admin = db.getSiblingDB("admin");
@@ -32,11 +39,11 @@ if (!initialized) {
   const result = admin.runCommand({
     replSetInitiate: {
       _id: replicaSetName,
-      members: [
-        { _id: 0, host: "mongodb1:27017", priority: 2 },
-        { _id: 1, host: "mongodb2:27017", priority: 1 },
-        { _id: 2, host: "mongodb3:27017", priority: 1 },
-      ],
+      members: memberHosts.map((host, index) => ({
+        _id: index,
+        host: `${host}:27017`,
+        priority: index === 0 ? 2 : 1,
+      })),
     },
   });
   if (result.ok !== 1) {

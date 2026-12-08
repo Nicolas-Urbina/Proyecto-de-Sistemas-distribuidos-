@@ -66,7 +66,8 @@ func manejarAuditoria(respuesta http.ResponseWriter, peticion *http.Request) {
 
 		idString := nuevaID.Hex()
 
-		if coleccionAuditoria == nil {
+		coleccion := coleccionParaTransaccion(entrada.TransaccionID)
+		if coleccion == nil {
 			respuesta.WriteHeader(http.StatusServiceUnavailable)
 			respuesta.Write([]byte(`{"error": "MongoDB no disponible", "mensaje": "La auditoría no se registró."}`))
 			return
@@ -74,7 +75,7 @@ func manejarAuditoria(respuesta http.ResponseWriter, peticion *http.Request) {
 
 		contextoGuardado, cancelarGuardado := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancelarGuardado()
-		if _, errorInsertar := coleccionAuditoria.InsertOne(contextoGuardado, nuevaTraza); errorInsertar != nil {
+		if _, errorInsertar := coleccion.InsertOne(contextoGuardado, nuevaTraza); errorInsertar != nil {
 			fmt.Println("[ERROR] No se pudo guardar la auditoria en MongoDB:", errorInsertar)
 			respuesta.WriteHeader(http.StatusServiceUnavailable)
 			respuesta.Write([]byte(`{"error": "MongoDB no disponible", "mensaje": "La auditoría no se registró."}`))
@@ -93,7 +94,7 @@ func manejarAuditoria(respuesta http.ResponseWriter, peticion *http.Request) {
 	case http.MethodGet:
 		listaDeTrazas := make([]RegistroAuditoria, 0)
 
-		if coleccionAuditoria == nil {
+		if len(coleccionesAuditoria) == 0 {
 			respuesta.WriteHeader(http.StatusServiceUnavailable)
 			respuesta.Write([]byte(`{"error": "MongoDB no disponible"}`))
 			return
@@ -101,26 +102,28 @@ func manejarAuditoria(respuesta http.ResponseWriter, peticion *http.Request) {
 
 		contextoConsulta, cancelarConsulta := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancelarConsulta()
-		cursor, errorConsulta := coleccionAuditoria.Find(contextoConsulta, bson.M{})
-		if errorConsulta != nil {
-			respuesta.WriteHeader(http.StatusServiceUnavailable)
-			respuesta.Write([]byte(`{"error": "No se pudo consultar MongoDB"}`))
-			return
-		}
-		defer cursor.Close(contextoConsulta)
-		for cursor.Next(contextoConsulta) {
-			var traza RegistroAuditoria
-			if err := cursor.Decode(&traza); err != nil {
-				respuesta.WriteHeader(http.StatusInternalServerError)
-				respuesta.Write([]byte(`{"error": "No se pudo leer una auditoría"}`))
+		for _, coleccion := range coleccionesAuditoria {
+			cursor, errorConsulta := coleccion.Find(contextoConsulta, bson.M{})
+			if errorConsulta != nil {
+				respuesta.WriteHeader(http.StatusServiceUnavailable)
+				respuesta.Write([]byte(`{"error": "No se pudo consultar MongoDB"}`))
 				return
 			}
-			listaDeTrazas = append(listaDeTrazas, traza)
-		}
-		if errorCursor := cursor.Err(); errorCursor != nil {
-			respuesta.WriteHeader(http.StatusServiceUnavailable)
-			respuesta.Write([]byte(`{"error": "No se pudo completar la consulta en MongoDB"}`))
-			return
+			defer cursor.Close(contextoConsulta)
+			for cursor.Next(contextoConsulta) {
+				var traza RegistroAuditoria
+				if err := cursor.Decode(&traza); err != nil {
+					respuesta.WriteHeader(http.StatusInternalServerError)
+					respuesta.Write([]byte(`{"error": "No se pudo leer una auditoría"}`))
+					return
+				}
+				listaDeTrazas = append(listaDeTrazas, traza)
+			}
+			if errorCursor := cursor.Err(); errorCursor != nil {
+				respuesta.WriteHeader(http.StatusServiceUnavailable)
+				respuesta.Write([]byte(`{"error": "No se pudo completar la consulta en MongoDB"}`))
+				return
+			}
 		}
 
 		respuesta.WriteHeader(http.StatusOK)
@@ -133,7 +136,8 @@ func manejarAuditoria(respuesta http.ResponseWriter, peticion *http.Request) {
 			respuesta.Write([]byte(`{"error": "El parámetro transaccion_id es obligatorio"}`))
 			return
 		}
-		if coleccionAuditoria == nil {
+		coleccion := coleccionParaTransaccion(transaccionID)
+		if coleccion == nil {
 			respuesta.WriteHeader(http.StatusServiceUnavailable)
 			respuesta.Write([]byte(`{"error": "MongoDB no disponible"}`))
 			return
@@ -141,7 +145,7 @@ func manejarAuditoria(respuesta http.ResponseWriter, peticion *http.Request) {
 
 		contextoEliminacion, cancelarEliminacion := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancelarEliminacion()
-		resultado, errorEliminacion := coleccionAuditoria.DeleteMany(
+		resultado, errorEliminacion := coleccion.DeleteMany(
 			contextoEliminacion,
 			bson.M{"transaccion_id": transaccionID},
 		)

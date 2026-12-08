@@ -53,7 +53,15 @@ def procesar_transaccion(payload: PayloadTransaccion) -> RespuestaTransaccion:
 def cancelar_transaccion(transaccion_id: str):
     with engine.begin() as connection:
         resultado = connection.execute(
-            text("DELETE FROM transacciones WHERE transaccion_id = CAST(:transaccion_id AS UUID)"),
+            text(
+                """
+                DELETE FROM transacciones AS t
+                USING transacciones_id_registry AS registry
+                WHERE t.transaccion_id = registry.transaccion_id
+                  AND t.marca_de_tiempo = registry.marca_de_tiempo
+                  AND registry.transaccion_id = CAST(:transaccion_id AS UUID)
+                """
+            ),
             {"transaccion_id": transaccion_id},
         )
         connection.execute(

@@ -8,7 +8,9 @@ $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 Push-Location $repositoryRoot
 
 $createdTransactionIds = [System.Collections.Generic.List[string]]::new()
+$createdAuditTransactionIds = [System.Collections.Generic.List[string]]::new()
 $stoppedPrimary = $null
+$stoppedPrimaries = [System.Collections.Generic.List[string]]::new()
 
 function Invoke-Docker {
   param([string[]]$DockerArguments)
@@ -30,13 +32,15 @@ function Invoke-Docker {
 function Invoke-MongoAdmin {
   param(
     [Parameter(Mandatory = $true)][string]$Expression,
-    [string]$Member
+    [string]$Member,
+    [ValidateSet('rs0', 'rs1')][string]$ReplicaSet = 'rs0'
   )
 
   $arguments = @(
     'compose', '--profile', 'mongo-tools', 'run', '--rm', '--no-deps',
     'mongodb-admin'
   )
+  $arguments += @('--replica-set', $ReplicaSet)
   if ($Member) {
     $arguments += @('--member', $Member)
   }
@@ -56,54 +60,52 @@ function Start-ComposeContainer {
 }
 
 function Remove-TestTransactions {
-  param([Parameter(Mandatory = $true)][string[]]$TransactionIds)
+  param(
+    [string[]]$TransactionIds = @(),
+    [string[]]$AuditOnlyTransactionIds = @()
+  )
 
-  $ids = @($TransactionIds | Select-Object -Unique)
-  if ($ids.Count -eq 0) {
+  $transactionIdsToRemove = @($TransactionIds | Select-Object -Unique)
+  $auditIds = @(($transactionIdsToRemove + $AuditOnlyTransactionIds) | Select-Object -Unique)
+  if ($auditIds.Count -eq 0) {
     return
   }
-  if (@($ids | Where-Object { $_ -notmatch '^[0-9a-fA-F-]{36}$' }).Count -gt 0) {
+  if (@($auditIds | Where-Object { $_ -notmatch '^[0-9a-fA-F-]{36}$' }).Count -gt 0) {
     throw 'Refusing to clean test data because a transaction ID is invalid.'
   }
 
-  $idsJavaScript = @($ids | ForEach-Object { "'$_'" }) -join ','
+  $idsJavaScript = @($auditIds | ForEach-Object { "'$_'" }) -join ','
   $mongoExpression = "const ids = [$idsJavaScript]; const result = db.getSiblingDB('auditoria_db').historial_transacciones.deleteMany({transaccion_id: { `$in: ids }}); print(result.deletedCount)"
-  $mongoOutput = Invoke-MongoAdmin -Expression $mongoExpression
-  $mongoMatch = [regex]::Match($mongoOutput, '(?m)^\s*(\d+)\s*$')
-  if (-not $mongoMatch.Success) {
-    throw "Could not confirm Mongo test-data cleanup: $mongoOutput"
+  $mongoDeleted = 0
+  foreach ($replicaSet in @('rs0', 'rs1')) {
+    $mongoOutput = Invoke-MongoAdmin -ReplicaSet $replicaSet -Expression $mongoExpression
+    $mongoMatch = [regex]::Match($mongoOutput, '(?m)^\s*(\d+)\s*$')
+    if (-not $mongoMatch.Success) {
+      throw "Could not confirm Mongo test-data cleanup on $replicaSet`: $mongoOutput"
+    }
+    $mongoDeleted += [int]$mongoMatch.Groups[1].Value
   }
 
-  $moduleBContainer = (Invoke-Docker -DockerArguments @('compose', 'ps', '-q', 'modulo-b1') -split '\r?\n' | Where-Object { $_ -match '^[a-f0-9]{12,64}$' } | Select-Object -First 1)
-  if (-not $moduleBContainer) {
-    throw 'Could not resolve a running module B container for safe test-data cleanup.'
+  $postgresDeleted = 0
+  if ($transactionIdsToRemove.Count -gt 0) {
+    $quotedIds = @($transactionIdsToRemove | ForEach-Object { "'$_'" }) -join ','
+    $sql = "WITH deleted AS (DELETE FROM transacciones WHERE transaccion_id IN ($quotedIds) RETURNING 1) SELECT count(*) FROM deleted;"
+    $postgresCommand = 'PGPASSWORD="$PATRONI_SUPERUSER_PASSWORD" psql --host=haproxy-postgres1 --username="$PATRONI_SUPERUSER_USERNAME" --dbname="$DB_NAME" --set=ON_ERROR_STOP=1 --no-align --tuples-only --command="' + $sql + '"'
+    $postgresOutput = Invoke-Docker -DockerArguments @('compose', 'exec', '-T', 'patroni1', 'sh', '-c', $postgresCommand)
+    $postgresMatch = [regex]::Match($postgresOutput, '(?m)^\s*(\d+)\s*$')
+    if (-not $postgresMatch.Success) {
+      throw "Could not confirm PostgreSQL test-data cleanup: $postgresOutput"
+    }
+    $postgresDeleted = [int]$postgresMatch.Groups[1].Value
   }
-  $moduleEnvironment = Invoke-Docker -DockerArguments @('inspect', '--format', '{{range .Config.Env}}{{println .}}{{end}}', $moduleBContainer)
-  $databaseUrlLine = ($moduleEnvironment -split '\r?\n' | Where-Object { $_ -like 'DATABASE_URL=*' } | Select-Object -First 1)
-  if (-not $databaseUrlLine) {
-    throw 'Could not resolve module B database configuration for test-data cleanup.'
-  }
-  $databaseUri = [uri]$databaseUrlLine.Substring('DATABASE_URL='.Length)
-  $databaseUser = [uri]::UnescapeDataString($databaseUri.UserInfo.Split(':')[0])
-  $databaseName = [uri]::UnescapeDataString($databaseUri.AbsolutePath.TrimStart('/'))
-  $postgresContainer = (Invoke-Docker -DockerArguments @('compose', 'ps', '--all', '-q', 'db-relacional') -split '\r?\n' | Where-Object { $_ -match '^[a-f0-9]{12,64}$' } | Select-Object -First 1)
-  if (-not $postgresContainer) {
-    throw 'Could not resolve the existing PostgreSQL container for safe test-data cleanup.'
-  }
-
-  $quotedIds = @($ids | ForEach-Object { "'$_'" }) -join ','
-  $sql = "WITH deleted AS (DELETE FROM transacciones WHERE transaccion_id IN ($quotedIds) RETURNING 1) SELECT count(*) FROM deleted;"
-  $postgresOutput = Invoke-Docker -DockerArguments @('exec', $postgresContainer, 'psql', '-U', $databaseUser, '-d', $databaseName, '-v', 'ON_ERROR_STOP=1', '-Atc', $sql)
-  $postgresMatch = [regex]::Match($postgresOutput, '(?m)^\s*(\d+)\s*$')
-  if (-not $postgresMatch.Success) {
-    throw "Could not confirm PostgreSQL test-data cleanup: $postgresOutput"
-  }
-  Write-Output "Removed $($mongoMatch.Groups[1].Value) test audits and $($postgresMatch.Groups[1].Value) test transactions."
+  Write-Output "Removed $mongoDeleted test audits from the logical shards and $postgresDeleted PostgreSQL test transactions."
 }
 
 function Get-MongoMembers {
+  param([ValidateSet('rs0', 'rs1')][string]$ReplicaSet = 'rs0')
+
   $expression = "print(JSON.stringify(rs.status().members.map((member) => ({name: member.name, state: member.stateStr}))))"
-  $output = Invoke-MongoAdmin -Expression $expression
+  $output = Invoke-MongoAdmin -ReplicaSet $ReplicaSet -Expression $expression
   $jsonLine = ($output -split "`r?`n" | Where-Object { $_ -match '^\s*\[\{"name":' } | Select-Object -Last 1)
   if (-not $jsonLine) {
     throw "MongoDB status response did not contain member data: $output"
@@ -115,7 +117,9 @@ function Get-MongoMembers {
 }
 
 function Get-PrimaryName {
-  $members = @(Get-MongoMembers)
+  param([ValidateSet('rs0', 'rs1')][string]$ReplicaSet = 'rs0')
+
+  $members = @(Get-MongoMembers -ReplicaSet $ReplicaSet)
   $primary = @($members | Where-Object { $_.state -eq 'PRIMARY' })
   if ($primary.Count -ne 1) {
     throw "Expected one MongoDB primary; found $($primary.Count)."
@@ -155,26 +159,51 @@ function Get-TestAuditCount {
   return [int]$match.Groups[1].Value
 }
 
-try {
-  $members = @(Get-MongoMembers)
-  if (
-    $members.Count -ne 3 -or
-    @($members | Where-Object { $_.state -eq 'PRIMARY' }).Count -ne 1 -or
-    @($members | Where-Object { $_.state -eq 'SECONDARY' }).Count -ne 2
-  ) {
-    throw "Replica set is not healthy: $($members | ConvertTo-Json -Compress)"
-  }
-  $memberSummary = @($members | ForEach-Object { "$($_.name)=$($_.state)" }) -join ', '
-  Write-Output "Replica set members: $memberSummary"
+function Get-PartitionIndex {
+  param([Parameter(Mandatory = $true)][string]$TransactionId)
 
-  $baselineCounts = @{}
-  foreach ($member in @('mongodb1', 'mongodb2', 'mongodb3')) {
-    $baselineCounts[$member] = Get-AuditCount -Member $member
+  [uint64]$hash = 2166136261
+  foreach ($byte in [System.Text.Encoding]::UTF8.GetBytes($TransactionId)) {
+    $hash = ([uint64]($hash -bxor [uint64]$byte) * [uint64]16777619) -band [uint64]4294967295
   }
-  if (($baselineCounts.Values | Select-Object -Unique).Count -ne 1) {
-    throw "Existing audit counts differ across members: $($baselineCounts | ConvertTo-Json -Compress)"
+  return [int]($hash % 2)
+}
+
+function New-TestTransactionIdForPartition {
+  param([Parameter(Mandatory = $true)][ValidateSet(0, 1)][int]$Partition)
+
+  do {
+    $transactionId = [guid]::NewGuid().ToString()
+  } while ((Get-PartitionIndex -TransactionId $transactionId) -ne $Partition)
+  return $transactionId
+}
+
+try {
+  $replicaSetMembers = @{
+    rs0 = @('mongodb1', 'mongodb2', 'mongodb3')
+    rs1 = @('mongodb4', 'mongodb5', 'mongodb6')
   }
-  Write-Output "Existing audit documents on each member: $($baselineCounts['mongodb1'])"
+  foreach ($replicaSet in @('rs0', 'rs1')) {
+    $members = @(Get-MongoMembers -ReplicaSet $replicaSet)
+    if (
+      $members.Count -ne 3 -or
+      @($members | Where-Object { $_.state -eq 'PRIMARY' }).Count -ne 1 -or
+      @($members | Where-Object { $_.state -eq 'SECONDARY' }).Count -ne 2
+    ) {
+      throw "$replicaSet is not healthy: $($members | ConvertTo-Json -Compress)"
+    }
+    $memberSummary = @($members | ForEach-Object { "$($_.name)=$($_.state)" }) -join ', '
+    Write-Output "$replicaSet members: $memberSummary"
+
+    $baselineCounts = @{}
+    foreach ($member in $replicaSetMembers[$replicaSet]) {
+      $baselineCounts[$member] = Get-AuditCount -Member $member
+    }
+    if (($baselineCounts.Values | Select-Object -Unique).Count -ne 1) {
+      throw "$replicaSet audit counts differ across members: $($baselineCounts | ConvertTo-Json -Compress)"
+    }
+    Write-Output "$replicaSet audit documents on each member: $($baselineCounts[$replicaSetMembers[$replicaSet][0]])"
+  }
 
   $jobs = @()
   $batchTimer = [System.Diagnostics.Stopwatch]::StartNew()
@@ -245,102 +274,113 @@ try {
     Write-Output "Concurrent load: $($successfulRequests.Count)/$Iterations successful; TPS=$tps; p95=${p95}ms; p99=${p99}ms"
   }
 
-  $stoppedPrimary = Get-PrimaryName
-  Write-Output "Stopping current primary $stoppedPrimary to verify election and driver recovery."
-  Invoke-Docker -DockerArguments @('compose', 'stop', $stoppedPrimary) | Out-Null
+  foreach ($replicaSet in @('rs0', 'rs1')) {
+    $partition = if ($replicaSet -eq 'rs0') { 0 } else { 1 }
+    $stoppedPrimary = Get-PrimaryName -ReplicaSet $replicaSet
+    $failedMember = $stoppedPrimary
+    $stoppedPrimaries.Add($stoppedPrimary)
+    Write-Output "Stopping $replicaSet primary $stoppedPrimary to verify election and driver recovery."
+    Invoke-Docker -DockerArguments @('compose', 'stop', $stoppedPrimary) | Out-Null
 
-  try {
-    $electionTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    $deadline = [DateTime]::UtcNow.AddSeconds(90)
-    $newPrimary = $null
-    while ([DateTime]::UtcNow -lt $deadline) {
+    try {
+      $electionTimer = [System.Diagnostics.Stopwatch]::StartNew()
+      $deadline = [DateTime]::UtcNow.AddSeconds(90)
+      $newPrimary = $null
+      while ([DateTime]::UtcNow -lt $deadline) {
+        try {
+          $candidate = Get-PrimaryName -ReplicaSet $replicaSet
+          if ($candidate -ne $stoppedPrimary) {
+            $newPrimary = $candidate
+            break
+          }
+        } catch {
+          Write-Verbose "$replicaSet election is still in progress."
+        }
+        Start-Sleep -Seconds 2
+      }
+      $electionTimer.Stop()
+      if (-not $newPrimary) {
+        throw "$replicaSet did not elect a replacement primary within 90 seconds."
+      }
+      Write-Output "$replicaSet elected $newPrimary after $([Math]::Round($electionTimer.Elapsed.TotalMilliseconds))ms."
+
+      $auditTransactionId = New-TestTransactionIdForPartition -Partition $partition
+      $recoveryPayload = @{
+        transaccion_id = $auditTransactionId
+        evento = 'REPLICA_SET_FAILOVER_TEST'
+        origen_ip = '127.0.0.1'
+        payload_hash = "failover-$runId-$replicaSet"
+      } | ConvertTo-Json -Compress
+      $recoveryResponse = Invoke-RestMethod `
+        -Uri 'http://localhost:8080/api/auditoria' `
+        -Method Post `
+        -ContentType 'application/json' `
+        -Body $recoveryPayload `
+        -TimeoutSec 60
+      if (-not $recoveryResponse.auditoria_id) {
+        throw "$replicaSet application write after election returned no audit ID."
+      }
+      $createdAuditTransactionIds.Add($auditTransactionId)
+      Write-Output "$replicaSet application write after election succeeded."
+    } finally {
+      Start-ComposeContainer -Service $stoppedPrimary
+      $stoppedPrimary = $null
+    }
+
+    $rejoinDeadline = [DateTime]::UtcNow.AddSeconds(120)
+    $rejoined = $false
+    $rejoinedState = $null
+    while ([DateTime]::UtcNow -lt $rejoinDeadline) {
       try {
-        $candidate = Get-PrimaryName
-        if ($candidate -ne $stoppedPrimary) {
-          $newPrimary = $candidate
+        $members = @(Get-MongoMembers -ReplicaSet $replicaSet)
+        $returnedMember = @($members | Where-Object { $_.name -like "$failedMember`:27017" })
+        $primaryCount = @($members | Where-Object { $_.state -eq 'PRIMARY' }).Count
+        $secondaryCount = @($members | Where-Object { $_.state -eq 'SECONDARY' }).Count
+        if (
+          $returnedMember.Count -eq 1 -and
+          $returnedMember[0].state -in @('PRIMARY', 'SECONDARY') -and
+          $members.Count -eq 3 -and
+          $primaryCount -eq 1 -and
+          $secondaryCount -eq 2
+        ) {
+          $rejoined = $true
+          $rejoinedState = $returnedMember[0].state
           break
         }
       } catch {
-        Write-Verbose "Replica-set election is still in progress."
+        Write-Verbose "Waiting for $replicaSet member to rejoin."
       }
       Start-Sleep -Seconds 2
     }
-    $electionTimer.Stop()
-    if (-not $newPrimary) {
-      throw "No replacement primary was elected within 90 seconds."
+    if (-not $rejoined) {
+      throw "$failedMember did not rejoin $replicaSet within 120 seconds."
     }
-    Write-Output "Elected $newPrimary after $([Math]::Round($electionTimer.Elapsed.TotalMilliseconds))ms."
-
-    $recoveryPayload = @{
-      monto = 1
-      moneda = 'HA'
-      cuenta_origen = "rs-recovery-$runId"
-      cuenta_destino = "rs-recovery-target-$runId"
-      descripcion = "Mongo primary failover recovery test $runId"
-    } | ConvertTo-Json -Compress
-    $recoveryResponse = Invoke-RestMethod `
-      -Uri 'http://localhost:8080/api/transacciones' `
-      -Method Post `
-      -ContentType 'application/json' `
-      -Body $recoveryPayload `
-      -TimeoutSec 60
-    $recoveryTransactionId = [string]$recoveryResponse.transaccion.transaccion_id
-    if (-not $recoveryTransactionId) {
-      throw 'The application did not return a transaction ID after primary failover.'
-    }
-    $createdTransactionIds.Add($recoveryTransactionId)
-    Write-Output "Application write after election succeeded: $recoveryTransactionId"
-  } finally {
-    Start-ComposeContainer -Service $stoppedPrimary
+    Write-Output "$replicaSet member $failedMember rejoined as $rejoinedState."
   }
 
-  $rejoinDeadline = [DateTime]::UtcNow.AddSeconds(120)
-  $rejoined = $false
-  $rejoinedState = $null
-  while ([DateTime]::UtcNow -lt $rejoinDeadline) {
-    try {
-      $members = @(Get-MongoMembers)
-      $returnedMember = @($members | Where-Object { $_.name -like "$stoppedPrimary`:27017" })
-      $primaryCount = @($members | Where-Object { $_.state -eq 'PRIMARY' }).Count
-      $secondaryCount = @($members | Where-Object { $_.state -eq 'SECONDARY' }).Count
-      if (
-        $returnedMember.Count -eq 1 -and
-        $returnedMember[0].state -in @('PRIMARY', 'SECONDARY') -and
-        $members.Count -eq 3 -and
-        $primaryCount -eq 1 -and
-        $secondaryCount -eq 2
-      ) {
-        $rejoined = $true
-        $rejoinedState = $returnedMember[0].state
-        break
+  $allTestTransactionIds = @($createdTransactionIds.ToArray() + $createdAuditTransactionIds.ToArray())
+  foreach ($replicaSet in @('rs0', 'rs1')) {
+    $partition = if ($replicaSet -eq 'rs0') { 0 } else { 1 }
+    $shardTransactionIds = @($allTestTransactionIds | Where-Object {
+      (Get-PartitionIndex -TransactionId $_) -eq $partition
+    })
+    foreach ($member in $replicaSetMembers[$replicaSet]) {
+      $replicatedCount = Get-TestAuditCount -Member $member -TransactionIds $shardTransactionIds
+      if ($replicatedCount -ne $shardTransactionIds.Count) {
+        throw "$member contains $replicatedCount of $($shardTransactionIds.Count) audits for $replicaSet."
       }
-    } catch {
-      Write-Verbose "Waiting for the restarted member to rejoin."
+      Write-Output "$member replicated all $replicatedCount test audits for $replicaSet."
     }
-    Start-Sleep -Seconds 2
-  }
-  if (-not $rejoined) {
-    throw "$stoppedPrimary did not rejoin as SECONDARY within 120 seconds."
-  }
-  Write-Output "$stoppedPrimary rejoined as $rejoinedState."
-
-  $expectedTestAudits = $createdTransactionIds.Count
-  foreach ($member in @('mongodb1', 'mongodb2', 'mongodb3')) {
-    $replicatedCount = Get-TestAuditCount -Member $member -TransactionIds $createdTransactionIds.ToArray()
-    if ($replicatedCount -ne $expectedTestAudits) {
-      throw "$member contains $replicatedCount of $expectedTestAudits test audits."
-    }
-    Write-Output "$member replicated all $replicatedCount test audits."
   }
 
   if ($failedRequests.Count -gt 0) {
     throw "$($failedRequests.Count) concurrent HTTP requests failed."
   }
 } finally {
-  if ($stoppedPrimary) {
-    $serviceState = & docker compose ps --status running -q $stoppedPrimary 2>$null
+  foreach ($service in $stoppedPrimaries) {
+    $serviceState = & docker compose ps --status running -q $service 2>$null
     if ($LASTEXITCODE -eq 0 -and -not $serviceState) {
-      Start-ComposeContainer -Service $stoppedPrimary
+      Start-ComposeContainer -Service $service
     }
   }
 
@@ -350,7 +390,9 @@ try {
     }
   }
   try {
-    Remove-TestTransactions -TransactionIds $createdTransactionIds.ToArray()
+    Remove-TestTransactions `
+      -TransactionIds $createdTransactionIds.ToArray() `
+      -AuditOnlyTransactionIds $createdAuditTransactionIds.ToArray()
   } catch {
     Write-Warning "Test-data cleanup failed: $($_.Exception.Message)"
   }

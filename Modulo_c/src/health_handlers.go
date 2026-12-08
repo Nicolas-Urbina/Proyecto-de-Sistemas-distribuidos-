@@ -32,7 +32,7 @@ func manejarEstadoServidor(respuesta http.ResponseWriter, peticion *http.Request
 		http.Error(respuesta, `{"error":"No se pudo obtener el identificador de instancia"}`, http.StatusInternalServerError)
 		return
 	}
-	if clienteMongo == nil {
+	if len(clientesMongo) == 0 {
 		respuesta.WriteHeader(http.StatusServiceUnavailable)
 		json.NewEncoder(respuesta).Encode(map[string]string{
 			"estado":      "degradado",
@@ -42,13 +42,15 @@ func manejarEstadoServidor(respuesta http.ResponseWriter, peticion *http.Request
 	}
 	contexto, cancelar := context.WithTimeout(peticion.Context(), 2*time.Second)
 	defer cancelar()
-	if err := clienteMongo.Ping(contexto, nil); err != nil {
-		respuesta.WriteHeader(http.StatusServiceUnavailable)
-		json.NewEncoder(respuesta).Encode(map[string]string{
-			"estado":      "degradado",
-			"instance_id": identificadorInstancia,
-		})
-		return
+	for _, cliente := range clientesMongo {
+		if err := cliente.Ping(contexto, nil); err != nil {
+			respuesta.WriteHeader(http.StatusServiceUnavailable)
+			json.NewEncoder(respuesta).Encode(map[string]string{
+				"estado":      "degradado",
+				"instance_id": identificadorInstancia,
+			})
+			return
+		}
 	}
 	json.NewEncoder(respuesta).Encode(map[string]string{
 		"estado":      "ok",

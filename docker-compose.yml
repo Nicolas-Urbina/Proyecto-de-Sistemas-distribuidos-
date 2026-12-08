@@ -70,7 +70,8 @@ x-modulo-c: &modulo-c
   environment:
     PORT: "6001"
     MONGO_DB: auditoria_db
-    MONGO_URI_FILE: /run/mongo-client/mongo-uri
+    MONGO_URI_FILE: /run/mongo-client/mongo-uri-rs0
+    MONGO_URI_SECONDARY_FILE: /run/mongo-client/mongo-uri-rs1
   depends_on:
     mongodb1:
       condition: service_healthy
@@ -79,6 +80,14 @@ x-modulo-c: &modulo-c
     mongodb3:
       condition: service_healthy
     mongodb-bootstrap:
+      condition: service_completed_successfully
+    mongodb4:
+      condition: service_healthy
+    mongodb5:
+      condition: service_healthy
+    mongodb6:
+      condition: service_healthy
+    mongodb-bootstrap-rs1:
       condition: service_completed_successfully
   volumes:
     - mongo-client-secrets:/run/mongo-client:ro
@@ -103,6 +112,7 @@ x-mongodb-node: &mongodb-node
   entrypoint: ["/bin/bash", "/scripts/mongo-entrypoint.sh"]
   expose:
     - "27017"
+  mem_limit: 512m
   restart: unless-stopped
   healthcheck:
     test:
@@ -359,6 +369,51 @@ services:
       <<: *mongo-node-dependencies
     networks: *mongo-node-networks
 
+  mongodb4:
+    <<: *mongodb-node
+    hostname: mongodb4
+    environment:
+      MONGO_REPLICA_SET: rs1
+    volumes:
+      - mongo4-data:/data/db
+      - mongo-keyfile-data:/run/mongo-keyfile:ro
+      - mongo-client-secrets:/run/mongo-client:ro
+      - ./infra/mongodb/mongo-entrypoint.sh:/scripts/mongo-entrypoint.sh:ro
+      - ./infra/mongodb/mongo-healthcheck.sh:/scripts/mongo-healthcheck.sh:ro
+    depends_on:
+      <<: *mongo-node-dependencies
+    networks: *mongo-node-networks
+
+  mongodb5:
+    <<: *mongodb-node
+    hostname: mongodb5
+    environment:
+      MONGO_REPLICA_SET: rs1
+    volumes:
+      - mongo5-data:/data/db
+      - mongo-keyfile-data:/run/mongo-keyfile:ro
+      - mongo-client-secrets:/run/mongo-client:ro
+      - ./infra/mongodb/mongo-entrypoint.sh:/scripts/mongo-entrypoint.sh:ro
+      - ./infra/mongodb/mongo-healthcheck.sh:/scripts/mongo-healthcheck.sh:ro
+    depends_on:
+      <<: *mongo-node-dependencies
+    networks: *mongo-node-networks
+
+  mongodb6:
+    <<: *mongodb-node
+    hostname: mongodb6
+    environment:
+      MONGO_REPLICA_SET: rs1
+    volumes:
+      - mongo6-data:/data/db
+      - mongo-keyfile-data:/run/mongo-keyfile:ro
+      - mongo-client-secrets:/run/mongo-client:ro
+      - ./infra/mongodb/mongo-entrypoint.sh:/scripts/mongo-entrypoint.sh:ro
+      - ./infra/mongodb/mongo-healthcheck.sh:/scripts/mongo-healthcheck.sh:ro
+    depends_on:
+      <<: *mongo-node-dependencies
+    networks: *mongo-node-networks
+
   mongodb-bootstrap:
     image: mongo:7
     entrypoint: ["/bin/bash", "/scripts/bootstrap-mongo-replica-set.sh"]
@@ -369,6 +424,7 @@ services:
     environment:
       MONGO_DB: auditoria_db
       MONGO_REPLICA_SET: rs0
+      MONGO_MEMBERS: mongodb1,mongodb2,mongodb3
     network_mode: "service:mongodb1"
     depends_on:
       mongodb1:
@@ -379,12 +435,34 @@ services:
         condition: service_healthy
     restart: "no"
 
+  mongodb-bootstrap-rs1:
+    image: mongo:7
+    entrypoint: ["/bin/bash", "/scripts/bootstrap-mongo-replica-set.sh"]
+    volumes:
+      - mongo-bootstrap-secrets:/run/mongo-bootstrap:ro
+      - ./infra/mongodb/bootstrap-mongo-replica-set.sh:/scripts/bootstrap-mongo-replica-set.sh:ro
+      - ./infra/mongodb/init-replica-set.js:/scripts/init-replica-set.js:ro
+    environment:
+      MONGO_DB: auditoria_db
+      MONGO_REPLICA_SET: rs1
+      MONGO_MEMBERS: mongodb4,mongodb5,mongodb6
+    network_mode: "service:mongodb4"
+    depends_on:
+      mongodb4:
+        condition: service_healthy
+      mongodb5:
+        condition: service_healthy
+      mongodb6:
+        condition: service_healthy
+    restart: "no"
+
   mongodb-admin:
     image: mongo:7
     entrypoint: ["/bin/bash", "/scripts/mongo-admin.sh"]
     volumes:
       - mongo-bootstrap-secrets:/run/mongo-bootstrap:ro
       - ./infra/mongodb/mongo-admin.sh:/scripts/mongo-admin.sh:ro
+      - ./infra/mongodb/migrate-logical-shards.js:/scripts/migrate-logical-shards.js:ro
     networks:
       - mongodb-net
     profiles:
@@ -548,6 +626,9 @@ volumes:
   mongo-data:
   mongo2-data:
   mongo3-data:
+  mongo4-data:
+  mongo5-data:
+  mongo6-data:
   mongo-keyfile-data:
   mongo-bootstrap-secrets:
   mongo-client-secrets:

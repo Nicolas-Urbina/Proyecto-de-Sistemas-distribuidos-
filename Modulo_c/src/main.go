@@ -12,7 +12,7 @@ func main() {
 		puerto = "6001"
 	}
 
-	urlMongo, errorURI := cargarMongoURI()
+	urisMongo, errorURI := cargarMongoURIs()
 	if errorURI != nil {
 		fmt.Println("[ERROR] No se pudo cargar la configuración de MongoDB:", errorURI)
 		os.Exit(1)
@@ -23,7 +23,10 @@ func main() {
 		nombreDB = "auditoria_db"
 	}
 
-	conectarMongo(urlMongo, nombreDB)
+	if errorConexion := conectarMongo(urisMongo, nombreDB); errorConexion != nil {
+		fmt.Println("[ERROR] No se pudo inicializar MongoDB:", errorConexion)
+		os.Exit(1)
+	}
 
 	// Rutas de estado y salud (compatibles con el formato de Módulo B y Módulo A)
 	http.HandleFunc("/", manejarRaiz)

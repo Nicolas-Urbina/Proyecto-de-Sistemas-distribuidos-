@@ -3,36 +3,84 @@ package main
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"time"
 
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 var (
-	coleccionAuditoria *mongo.Collection
-	clienteMongo       *mongo.Client
+	coleccionesAuditoria []*mongo.Collection
+	clientesMongo        []*mongo.Client
 )
 
-func conectarMongo(urlMongo, nombreDB string) {
-	// Conectar a MongoDB con timeout de 5 segundos.
-	contexto, cancelar := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelar()
-
-	cliente, errorConexion := mongo.Connect(contexto, options.Client().ApplyURI(urlMongo))
-	if errorConexion != nil {
-		fmt.Println("[AVISO] No se pudo conectar a MongoDB:", errorConexion)
-		return
+func conectarMongo(uris []string, nombreDB string) error {
+	if len(uris) == 0 {
+		return fmt.Errorf("no se configuraron conexiones de MongoDB")
 	}
 
-	clienteMongo = cliente
-	coleccionAuditoria = cliente.Database(nombreDB).Collection("historial_transacciones")
+	conectados := make([]*mongo.Client, 0, len(uris))
+	colecciones := make([]*mongo.Collection, 0, len(uris))
+	for indice, uri := range uris {
+		contexto, cancelar := context.WithTimeout(context.Background(), 10*time.Second)
+		cliente, err := mongo.Connect(
+			contexto,
+			options.Client().
+				ApplyURI(uri).
+				SetServerSelectionTimeout(5*time.Second),
+		)
+		if err == nil {
+			err = cliente.Ping(contexto, nil)
+		}
+		coleccion := (*mongo.Collection)(nil)
+		if err == nil {
+			coleccion = cliente.Database(nombreDB).Collection("historial_transacciones")
+			_, err = coleccion.Indexes().CreateOne(contexto, mongo.IndexModel{
+				Keys: bson.D{{Key: "transaccion_id", Value: 1}},
+			})
+			if err == nil {
+				conectados = append(conectados, cliente)
+				colecciones = append(colecciones, coleccion)
+			}
+		}
+		cancelar()
 
-	errorPing := cliente.Ping(contexto, nil)
-	if errorPing != nil {
-		fmt.Println("[AVISO] MongoDB no respondió al ping:", errorPing)
-		return
+		if err != nil {
+			if cliente != nil {
+				contextoCierre, cancelarCierre := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = cliente.Disconnect(contextoCierre)
+				cancelarCierre()
+			}
+			for _, clienteConectado := range conectados {
+				contextoCierre, cancelarCierre := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = clienteConectado.Disconnect(contextoCierre)
+				cancelarCierre()
+			}
+			return fmt.Errorf("no se pudo inicializar el shard lógico %d de MongoDB: %w", indice, err)
+		}
 	}
 
-	fmt.Println("[OK] Conectado a MongoDB.")
+	clientesMongo = conectados
+	coleccionesAuditoria = colecciones
+	fmt.Printf("[OK] Conectado a %d shards lógicos de MongoDB.\n", len(clientesMongo))
+	return nil
+}
+
+func indiceParticionAuditoria(transaccionID string, cantidad int) int {
+	if cantidad <= 0 {
+		return -1
+	}
+	hasher := fnv.New32a()
+	_, _ = hasher.Write([]byte(transaccionID))
+	return int(hasher.Sum32() % uint32(cantidad))
+}
+
+func coleccionParaTransaccion(transaccionID string) *mongo.Collection {
+	indice := indiceParticionAuditoria(transaccionID, len(coleccionesAuditoria))
+	if indice < 0 {
+		return nil
+	}
+	return coleccionesAuditoria[indice]
 }

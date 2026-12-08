@@ -6,23 +6,45 @@ import (
 	"strings"
 )
 
-func cargarMongoURI() (string, error) {
-	if ruta := os.Getenv("MONGO_URI_FILE"); ruta != "" {
-		contenido, err := os.ReadFile(ruta)
-		if err != nil {
-			return "", fmt.Errorf("no se pudo leer MONGO_URI_FILE: %w", err)
+func cargarMongoURIs() ([]string, error) {
+	primaryURI, err := cargarMongoURI("MONGO_URI_FILE")
+	if err != nil {
+		return nil, err
+	}
+	if primaryURI == "" {
+		primaryURI = strings.TrimSpace(os.Getenv("MONGO_URI"))
+		if primaryURI == "" {
+			primaryURI = "mongodb://localhost:27017"
 		}
-
-		uri := strings.TrimSpace(string(contenido))
-		if uri == "" {
-			return "", fmt.Errorf("MONGO_URI_FILE está vacío")
-		}
-		return uri, nil
 	}
 
-	if uri := strings.TrimSpace(os.Getenv("MONGO_URI")); uri != "" {
-		return uri, nil
+	uris := []string{primaryURI}
+	secondaryURI, err := cargarMongoURI("MONGO_URI_SECONDARY_FILE")
+	if err != nil {
+		return nil, err
+	}
+	if secondaryURI == "" {
+		secondaryURI = strings.TrimSpace(os.Getenv("MONGO_URI_SECONDARY"))
+	}
+	if secondaryURI != "" {
+		uris = append(uris, secondaryURI)
+	}
+	return uris, nil
+}
+
+func cargarMongoURI(variable string) (string, error) {
+	ruta := os.Getenv(variable)
+	if ruta == "" {
+		return "", nil
 	}
 
-	return "mongodb://localhost:27017", nil
+	contenido, err := os.ReadFile(ruta)
+	if err != nil {
+		return "", fmt.Errorf("no se pudo leer %s: %w", variable, err)
+	}
+	uri := strings.TrimSpace(string(contenido))
+	if uri == "" {
+		return "", fmt.Errorf("%s está vacío", variable)
+	}
+	return uri, nil
 }

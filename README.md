@@ -135,50 +135,60 @@ curl -i http://localhost:8080/api/auditoria
 En PowerShell, `curl.exe` evita el alias de `Invoke-WebRequest`. No se
 modificaron las bases ni sus volúmenes.
 
-## MongoDB Replica Set (etapa actual)
+## MongoDB: distribución lógica y alta disponibilidad
 
-MongoDB 7 usa `rs0` con tres contenedores y volúmenes independientes:
-`mongodb1` (preferido como primario inicial), `mongodb2` y `mongodb3`. El
-volumen existente `mongo-data` se conserva y se reutiliza para `mongodb1`;
-`mongo2-data` y `mongo3-data` se crean para las réplicas nuevas. El bootstrap
-inicializa el Replica Set, crea un usuario administrativo y un usuario de
-aplicación con acceso limitado a `auditoria_db`, y espera un primario y dos
-secundarios antes de iniciar C.
+Las auditorías se distribuyen entre dos shards lógicos deterministas,
+implementados como Replica Sets independientes:
 
-Las credenciales, la URI de aplicación y la clave interna del Replica Set se
-generan una sola vez en volúmenes Docker privados; no se escriben en `.env`, el
-repositorio ni los logs. La URI de C usa los tres nodos,
-`replicaSet=rs0`, `retryWrites=true` y `w=majority`. MongoDB no publica puertos
-al host y sólo se conecta a C por la red interna `mongodb-net`. La red no usa
-TLS; no conectes contenedores no confiables a esa red.
+- `rs0`: `mongodb1`–`mongodb3`; reutiliza el volumen existente `mongo-data` en
+  `mongodb1`.
+- `rs1`: `mongodb4`–`mongodb6`; usa tres volúmenes nuevos e independientes.
 
-### Corte seguro desde MongoDB standalone
+El Módulo C aplica FNV-1a al UTF-8 de `transaccion_id` y calcula el resto entre
+dos. Cada auditoría vive en exactamente uno de los shards; sus tres miembros
+replican esa partición y no los datos del otro shard. POST y DELETE se dirigen
+al mismo Replica Set, mientras GET consulta ambos y falla explícitamente si no
+puede completar la lectura. Los contratos HTTP y la colección
+`auditoria_db.historial_transacciones` se conservan.
 
-Antes de cambiar el volumen, crea y verifica un respaldo lógico en una
-ubicación segura fuera del repositorio. El despliegue pausa temporalmente las
-escrituras externas mientras `mongo-data` cambia de standalone a Replica Set.
-No borres volúmenes:
+Se eligió esta distribución lógica porque está permitida por el objetivo y
+evita desplegar config servers, routers `mongos` y un balanceador de shards
+nativo. Los seis nodos tienen un límite de 512 MiB y una caché WiredTiger de
+0.25 GiB para respetar los recursos locales. La cantidad de shards forma parte
+del algoritmo: pasar de dos requiere una migración completa de los documentos.
+No se debe confundir la replicación interna de cada RS con la distribución
+entre `rs0` y `rs1`.
 
-```powershell
-docker exec db-nosql mongodump --db auditoria_db --archive=/tmp/mongo-pre-replicaset.archive.gz --gzip
-docker cp db-nosql:/tmp/mongo-pre-replicaset.archive.gz C:\ruta-segura\mongo-pre-replicaset.archive.gz
-docker exec db-nosql mongorestore --dryRun --gzip --archive=/tmp/mongo-pre-replicaset.archive.gz
+Las credenciales, las URI privadas y la clave interna se generan en volúmenes
+Docker privados. C lee las dos URI como archivos; MongoDB no publica puertos al
+host y sólo se conecta por `mongodb-net`. La red no usa TLS; no conectes
+contenedores no confiables a ella.
+
+### Migrar con seguridad desde MongoDB standalone
+
+El respaldo se genera en una ubicación privada fuera del repositorio y se
+restaura en un MongoDB temporal para comprobar su contenido. Durante el corte
+se detienen las escrituras y el contenedor standalone; su volumen no se borra ni
+se vuelve a montar simultáneamente:
+
+```bash
+backup=/ruta/segura/mongo-pre-distribucion.archive.gz
+scripts/backup-mongodb-standalone.sh "$backup"
 
 docker compose stop nginx-a modulo-c1 modulo-c2 modulo-c3
 docker stop db-nosql
-docker compose up -d --build modulo-c1 modulo-c2 modulo-c3
-$nginxA = docker compose ps --all -q nginx-a
-docker start $nginxA
+docker compose up -d mongodb1 mongodb2 mongodb3 mongodb4 mongodb5 mongodb6 \
+  mongodb-bootstrap mongodb-bootstrap-rs1
 docker compose ps
+
+scripts/migrate-mongodb-logical-shards.sh "$backup"
+docker compose up -d --build modulo-c1 modulo-c2 modulo-c3 nginx-c nginx-a
 ```
 
-La orden de Compose levanta únicamente C y sus dependencias Mongo; no migra ni
-reinicia PostgreSQL. Conserva detenido el contenedor `db-nosql` hasta verificar
-el Replica Set y no ejecutes `docker compose down -v`. Las auditorías existentes
-se mantienen en `mongo-data`; no se restauran sobre el volumen en uso.
-Después de verificar los tres miembros y conservar el respaldo, puedes retirar
-sólo el contenedor standalone obsoleto con `docker rm db-nosql`; no agregues
-`-v`, porque `mongo-data` ahora pertenece a `mongodb1`.
+La migración copia y verifica cada documento en `rs1` antes de quitarlo de
+`rs0`; es idempotente frente a una interrupción. Conserva detenido `db-nosql`
+y no uses `docker compose down -v`. El volumen `mongo-data` ya pertenece a
+`mongodb1`; no se restaura encima del volumen activo.
 
 ### Estado, réplica y conmutación
 
@@ -186,27 +196,27 @@ Consulta el estado autenticado del conjunto y cuenta las auditorías de cada
 nodo sin publicar credenciales:
 
 ```powershell
-docker compose --profile mongo-tools run --rm --no-deps mongodb-admin --eval "printjson(rs.status())"
+docker compose --profile mongo-tools run --rm --no-deps mongodb-admin --replica-set rs0 --eval "printjson(rs.status())"
+docker compose --profile mongo-tools run --rm --no-deps mongodb-admin --replica-set rs1 --eval "printjson(rs.status())"
 docker compose --profile mongo-tools run --rm --no-deps mongodb-admin --member mongodb1 --eval "print(db.getSiblingDB('auditoria_db').historial_transacciones.countDocuments({}))"
-docker compose --profile mongo-tools run --rm --no-deps mongodb-admin --member mongodb2 --eval "print(db.getSiblingDB('auditoria_db').historial_transacciones.countDocuments({}))"
-docker compose --profile mongo-tools run --rm --no-deps mongodb-admin --member mongodb3 --eval "print(db.getSiblingDB('auditoria_db').historial_transacciones.countDocuments({}))"
+docker compose --profile mongo-tools run --rm --no-deps mongodb-admin --member mongodb4 --eval "print(db.getSiblingDB('auditoria_db').historial_transacciones.countDocuments({}))"
 ```
 
-El helper no muestra las URIs ni contraseñas; `--member` conecta directamente a
-un nodo para verificar que cada secondary recibió los datos. Ejecuta la prueba
-reproducible desde PowerShell para generar escrituras concurrentes, medir TPS y
-latencias p95/p99, detener al primario actual, verificar la elección, escribir
-de nuevo mediante A y esperar la reincorporación del nodo:
+El helper no muestra URI ni contraseñas; `--member` permite comprobar cada
+réplica y `--replica-set` consulta la topología completa. La prueba reproducible
+comprueba ambos conjuntos, genera escrituras concurrentes, mide TPS y
+latencias p95/p99, detiene un primario de cada RS, verifica la elección y
+escribe por el Módulo C en el shard afectado:
 
 ```powershell
 .\infra\mongodb\test-replica-set.ps1 -Iterations 12
 ```
 
-La prueba limpia únicamente las transacciones y auditorías que ella creó. La
-elección y la reconexión no implican cero errores durante la ventana de
-transición; la escritura se comprueba después de que ya existe un nuevo
-primario. NGINX no reintenta automáticamente POST. La recuperación de Saga ante
-un fallo parcial y la caída de PostgreSQL no forman parte de esta prueba.
+La prueba limpia únicamente las transacciones y auditorías que ella creó. Cada
+RS tiene su propia elección; la escritura se comprueba después de que existe
+un nuevo primario. No se garantiza cero errores durante la elección. NGINX no
+reintenta automáticamente POST. La recuperación de Saga ante un fallo parcial
+y la caída de PostgreSQL no forman parte de esta prueba.
 
 Los health checks de Docker verifican el estado local de los servicios, pero no
 son health checks activos de upstream integrados en NGINX Open Source. NGINX
@@ -478,6 +488,55 @@ Se observaron desconexiones transitorias durante la elección, por lo que no se
 garantiza cero errores HTTP. Esta arquitectura tolera fallas de contenedor, pero
 los nodos PostgreSQL, etcd y HAProxy comparten el mismo host Docker: la caída
 del host sigue siendo un punto único de falla.
+
+## Particionamiento RANGE de `transacciones`
+
+`transacciones` se particiona mensualmente por `marca_de_tiempo` en UTC. La
+migración crea las particiones mensuales necesarias para los datos actuales y
+los próximos doce meses, más una partición `DEFAULT` para fechas fuera de ese
+rango. Las inserciones normales siguen dirigiéndose automáticamente según su
+timestamp.
+
+PostgreSQL exige incluir la clave de partición en una PK o restricción UNIQUE
+de una tabla particionada. La PK física pasa a ser
+`(transaccion_id, marca_de_tiempo)`; para conservar la unicidad global anterior
+de `transaccion_id`, `transacciones_id_registry` mantiene ese UUID como PK y un
+trigger registra cada inserción. Una FK con `ON DELETE CASCADE` mantiene el
+registro sincronizado. El DELETE de B consulta el timestamp del registro, lo
+que permite podar a la partición correspondiente sin cambiar el contrato HTTP.
+El corte conserva la tabla anterior como `transacciones_legacy`; no borra el
+respaldo ni el volumen PostgreSQL.
+
+Antes de migrar, detener las escrituras y verificar un respaldo reciente del
+clúster Patroni en una ubicación privada fuera del repositorio:
+
+```bash
+backup=/ruta/segura/patroni-pre-partitioning.dump
+scripts/backup-patroni-postgres.sh "$backup"
+scripts/verify-postgres-backup.sh "$backup" transacciones
+
+docker compose stop nginx-a nginx-b modulo-b1 modulo-b2 modulo-b3
+MIGRATION_MAINTENANCE=1 scripts/migrate-transacciones-partitioning.sh "$backup"
+docker compose up -d modulo-b1 modulo-b2 modulo-b3 nginx-b nginx-a
+```
+
+El script verifica checksum, formato del dump y el rol primario a través de
+HAProxy antes de ejecutar el DDL en una transacción. Si una validación falla,
+PostgreSQL revierte toda la migración. Tras el corte, comprobar la estructura,
+los conteos y la replicación:
+
+```bash
+docker compose exec -T patroni1 sh -c \
+  'PGPASSWORD="$PATRONI_SUPERUSER_PASSWORD" psql -h haproxy-postgres1 -U "$PATRONI_SUPERUSER_USERNAME" -d "$DB_NAME" -c "SELECT relid::regclass, isleaf FROM pg_partition_tree('\''public.transacciones'\'');" -c "SELECT count(*) FROM transacciones;" -c "SELECT count(*) FROM transacciones_id_registry;"'
+```
+
+La prueba de integración debe crear una transacción por el gateway, consultar
+el registro en PostgreSQL y cancelarla por el endpoint existente. También se
+verifica que la misma UUID no pueda insertarse con otra fecha y que Patroni
+replique las particiones y el registro en ambos nodos standby. Las fechas
+posteriores al horizonte precreado caen en `DEFAULT`; antes de necesitar nuevas
+particiones mensuales hay que ampliar el horizonte. No colocar tablas con FKs
+que referencien `transacciones` sin adaptar antes esta migración.
 
 ## Verificación de persistencia y salud
 
