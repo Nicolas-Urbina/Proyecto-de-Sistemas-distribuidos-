@@ -99,128 +99,158 @@
 
       <!-- VISTA 2: PEDIDOS Y TRANSACCIONES -->
       <section id="tab-pedidos" class="tab-view">
-        <div class="split-layout">
-          <div class="card form-card">
-            <h3>Registrar Nuevo Pedido</h3>
-            <p class="card-desc">Envía la transacción vía <strong>Módulo A (TS)</strong> hacia <strong>Módulo B (Python)</strong> y audita en <strong>Módulo C (Go)</strong>.</p>
-            <form id="order-form">
+        <div class="card order-create-card">
+          <div class="section-heading">
+            <div>
+              <h3>Nuevo pedido</h3>
+              <p class="card-desc">Registra los datos básicos; luego podrás asignar y seguir la entrega desde esta misma pantalla.</p>
+            </div>
+          </div>
+          <form id="order-form" class="order-create-form">
+            <div class="order-create-fields">
               <div class="form-group">
                 <label for="cliente">Cliente</label>
-                <input type="text" id="cliente" placeholder="Ej: Comercial Maule Ltda." required />
+                <input type="text" id="cliente" name="cliente" autocomplete="organization" placeholder="Nombre del cliente" required />
               </div>
               <div class="form-group">
                 <label for="direccion">Dirección de entrega</label>
-                <input type="text" id="direccion" placeholder="Ej: Av. Manso de Velasco 412, Curicó" required />
-              </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label for="descripcion-pedido">Descripción</label>
-                  <input type="text" id="descripcion-pedido" placeholder="Ej: Paquete de documentos" required />
-                </div>
-                <div class="form-group">
-                  <label for="repartidor">Repartidor asignado</label>
-                  <select id="repartidor">
-                    <option value="Carlos Muñoz">Carlos Muñoz</option>
-                    <option value="Valentina Soto">Valentina Soto</option>
-                    <option value="Matías Paredes">Matías Paredes</option>
-                  </select>
-                </div>
-              </div>
-              <button type="submit" class="btn btn-primary btn-full">Crear Pedido y Transacción</button>
-            </form>
-          </div>
-
-          <div class="card table-card">
-            <div class="card-header-row">
-              <h3>Pedidos y Entregas</h3>
-              <input type="text" id="order-search" class="search-input" placeholder="Buscar por ID, cliente o repartidor..." />
-            </div>
-            <div class="table-wrapper">
-              <table>
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Cliente</th>
-                    <th>Repartidor</th>
-                    <th>Nodo Procesador</th>
-                    <th>Estado</th>
-                    <th>Acciones</th>
-                  </tr>
-                </thead>
-                <tbody id="orders-tbody">
-                  <!-- Renderizado desde app.js -->
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-
-        <div class="card transaction-card">
-          <h3>Registrar Transacción</h3>
-          <p class="card-desc">La operación se procesa mediante A → B y se audita en C.</p>
-          <form id="transaction-form">
-            <div class="form-row transaction-fields">
-              <div class="form-group">
-                <label for="tx-monto">Monto</label>
-                <input type="number" id="tx-monto" min="1" step="0.01" required />
+                <input type="text" id="direccion" name="direccion" autocomplete="street-address" placeholder="Dirección" required />
               </div>
               <div class="form-group">
-                <label for="tx-moneda">Moneda</label>
-                <input type="text" id="tx-moneda" value="CLP" required />
-              </div>
-              <div class="form-group">
-                <label for="tx-origen">Cuenta origen</label>
-                <input type="text" id="tx-origen" required />
-              </div>
-              <div class="form-group">
-                <label for="tx-destino">Cuenta destino</label>
-                <input type="text" id="tx-destino" required />
+                <label for="descripcion-pedido">Descripción</label>
+                <input type="text" id="descripcion-pedido" name="descripcion" placeholder="Contenido o referencia" required />
               </div>
             </div>
-            <div class="form-group">
-              <label for="tx-descripcion">Descripción</label>
-              <input type="text" id="tx-descripcion" required />
-            </div>
-            <button type="submit" class="btn btn-primary">Crear transacción</button>
-          </form>
-          <form id="burst-form" class="burst-form">
-            <div class="form-row">
-              <div class="form-group">
-                <label for="burst-count">Cantidad (1–50)</label>
-                <input type="number" id="burst-count" min="1" max="50" value="5" required />
-              </div>
-              <div class="form-group">
-                <label for="burst-delay">Intervalo entre envíos (ms, mínimo 100)</label>
-                <input type="number" id="burst-delay" min="100" max="10000" value="500" step="100" required />
-              </div>
-            </div>
-            <button type="submit" class="btn btn-outline-warning">Generar ráfaga controlada</button>
+            <button type="submit" class="btn btn-primary create-order-button">Crear pedido</button>
           </form>
         </div>
 
-        <div class="card table-card transaction-history-card">
-          <div class="card-header-row">
+        <section class="card delivery-workspace" aria-labelledby="delivery-heading">
+          <div class="section-heading delivery-heading">
             <div>
-              <h3>Historial de Transacciones</h3>
-              <p class="card-desc">Registros persistidos y consultados desde la auditoría.</p>
+              <h3 id="delivery-heading">Gestión de entregas</h3>
+              <p class="card-desc">Selecciona un pedido para consultar su progreso, asignar repartidor o actualizar su estado.</p>
+            </div>
+            <span class="order-count" id="order-count">0 pedidos</span>
+          </div>
+
+          <div class="delivery-layout">
+            <aside class="delivery-list-panel" aria-label="Pedidos existentes">
+              <label for="order-search">Buscar pedido</label>
+              <input type="search" id="order-search" class="search-input" placeholder="Cliente, dirección o estado" autocomplete="off" />
+              <div id="order-list" class="order-list" role="listbox" aria-label="Selecciona un pedido">
+                <p class="empty-state">Cargando pedidos…</p>
+              </div>
+            </aside>
+
+            <div class="delivery-detail-panel">
+              <div id="order-empty" class="empty-state detail-empty">
+                <strong>Selecciona un pedido</strong>
+                <span>Sus datos, acciones e historial aparecerán aquí.</span>
+              </div>
+              <div id="order-detail-content" class="hidden" aria-live="polite"></div>
             </div>
           </div>
-          <div class="table-wrapper">
-            <table>
-              <thead>
-                <tr>
-                  <th>Fecha</th>
-                  <th>ID transacción</th>
-                  <th>Evento</th>
-                  <th>Descripción</th>
-                  <th>Origen</th>
-                  <th>Acciones</th>
-                </tr>
-              </thead>
-              <tbody id="transactions-tbody"></tbody>
-            </table>
+        </section>
+
+        <details class="card transaction-tools">
+          <summary>
+            <span>
+              <strong>Transacciones</strong>
+              <small>Crear, probar ráfagas y revisar el historial</small>
+            </span>
+            <span class="disclosure-icon" aria-hidden="true">⌄</span>
+          </summary>
+          <div class="transaction-tools-body">
+            <div class="transaction-workspace">
+              <section class="transaction-panel transaction-create-panel">
+                <div class="section-heading">
+                  <div>
+                    <h3>Registrar transacción</h3>
+                    <p class="card-desc">Completa los datos; el sistema la procesa y guarda su auditoría.</p>
+                  </div>
+                </div>
+                <form id="transaction-form">
+                  <div class="transaction-fields">
+                    <div class="form-group">
+                      <label for="tx-monto">Monto</label>
+                      <input type="number" id="tx-monto" min="1" step="0.01" placeholder="Ej. 15000" required />
+                    </div>
+                    <div class="form-group">
+                      <label for="tx-moneda">Moneda</label>
+                      <input type="text" id="tx-moneda" value="CLP" placeholder="CLP" required />
+                    </div>
+                    <div class="form-group">
+                      <label for="tx-origen">Cuenta origen</label>
+                      <input type="text" id="tx-origen" placeholder="Identificador de cuenta" required />
+                    </div>
+                    <div class="form-group">
+                      <label for="tx-destino">Cuenta destino</label>
+                      <input type="text" id="tx-destino" placeholder="Identificador de cuenta" required />
+                    </div>
+                    <div class="form-group transaction-description-field">
+                      <label for="tx-descripcion">Descripción</label>
+                      <input type="text" id="tx-descripcion" placeholder="Motivo o referencia" required />
+                    </div>
+                  </div>
+                  <div class="transaction-form-actions">
+                    <button type="submit" class="btn btn-primary">Registrar transacción</button>
+                    <span class="kpi-sub">Se registra en el historial de auditoría.</span>
+                  </div>
+                </form>
+              </section>
+
+              <section class="transaction-panel burst-panel">
+                <div class="section-heading">
+                  <div>
+                    <h3>Ráfaga controlada</h3>
+                    <p class="card-desc">Reutiliza los datos de arriba y envía solicitudes secuenciales.</p>
+                  </div>
+                  <span class="limit-badge">1–50 envíos</span>
+                </div>
+                <form id="burst-form">
+                  <div class="burst-fields">
+                    <div class="form-group">
+                      <label for="burst-count">Cantidad</label>
+                      <input type="number" id="burst-count" min="1" max="50" value="5" required />
+                    </div>
+                    <div class="form-group">
+                      <label for="burst-delay">Intervalo (ms)</label>
+                      <input type="number" id="burst-delay" min="100" max="10000" value="500" step="100" required />
+                    </div>
+                  </div>
+                  <button type="submit" class="btn btn-outline-warning">Iniciar ráfaga</button>
+                  <p class="form-hint">Intervalo permitido: 100–10000 ms. No se reintentan solicitudes fallidas.</p>
+                </form>
+              </section>
+            </div>
+
+            <section class="transaction-panel transaction-history-card">
+              <div class="card-header-row">
+                <div>
+                  <h3>Historial de transacciones</h3>
+                  <p class="card-desc">Transacciones registradas; los pedidos y entregas se consultan en Auditoría.</p>
+                </div>
+                <span class="order-count" id="transaction-count">0 movimientos</span>
+              </div>
+              <div class="table-wrapper">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Fecha</th>
+                      <th>ID transacción</th>
+                      <th>Evento</th>
+                      <th>Descripción</th>
+                      <th>Origen</th>
+                      <th>Acciones</th>
+                    </tr>
+                  </thead>
+                  <tbody id="transactions-tbody"></tbody>
+                </table>
+              </div>
+            </section>
           </div>
-        </div>
+        </details>
       </section>
 
       <!-- VISTA 3: AUDITORÍA Y EVENTOS -->

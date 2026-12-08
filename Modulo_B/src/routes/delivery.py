@@ -27,28 +27,42 @@ def asignar_repartidor(payload: PayloadAsignacion):
         ).mappings().one_or_none()
         if pedido is None:
             raise HTTPException(status_code=404, detail="Pedido no encontrado.")
-        if pedido["estado"] != "pendiente":
+        if pedido["estado"] not in {"pendiente", "asignada"}:
             raise HTTPException(
                 status_code=409,
-                detail="Solo se pueden asignar repartidores a pedidos pendientes.",
+                detail="Solo se pueden asignar o cambiar repartidores a pedidos pendientes o asignados.",
             )
 
+        reasignado = pedido["estado"] == "asignada"
         fecha = datetime.now(timezone.utc)
-        connection.execute(
-            text(
-                """
-                UPDATE pedidos
-                SET repartidor = :repartidor, estado = 'asignada'
-                WHERE pedido_id = :pedido_id
-                """
-            ),
-            {"pedido_id": pedido_id, "repartidor": repartidor},
-        )
-        registrar_seguimiento(connection, pedido_id, "asignada", fecha)
+        if reasignado:
+            connection.execute(
+                text(
+                    """
+                    UPDATE pedidos
+                    SET repartidor = :repartidor
+                    WHERE pedido_id = :pedido_id
+                    """
+                ),
+                {"pedido_id": pedido_id, "repartidor": repartidor},
+            )
+        else:
+            connection.execute(
+                text(
+                    """
+                    UPDATE pedidos
+                    SET repartidor = :repartidor, estado = 'asignada'
+                    WHERE pedido_id = :pedido_id
+                    """
+                ),
+                {"pedido_id": pedido_id, "repartidor": repartidor},
+            )
+            registrar_seguimiento(connection, pedido_id, "asignada", fecha)
         return {
             "pedido_id": pedido_id,
             "repartidor": repartidor,
-            "estado": "asignada",
+            "estado": pedido["estado"] if reasignado else "asignada",
+            "reasignado": reasignado,
         }
 
 @router.patch("/entregas/{pedido_id}/estado")

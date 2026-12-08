@@ -44,12 +44,20 @@ interfaz HTML/CSS/JavaScript existente y obtiene los datos por NGINX A:
   miembros Patroni, primarios y réplicas MongoDB, eventos de contenedor,
   cambios de primario y errores; también puedes actualizar manualmente. El
   estado `streaming` de Patroni se muestra como una réplica disponible.
-- **Pedidos:** crea pedidos, asigna repartidores, consulta seguimiento, avanza
-  estados permitidos por B y elimina el pedido/transacción con sus auditorías.
-- **Transacciones:** registra transacciones y consulta el historial persistido
-  de auditoría. La ráfaga es secuencial y limitada a 1–50 envíos, con un
-  intervalo configurable de 100–10000 ms; detenerse ante un error no reintenta
-  solicitudes cuyo resultado podría ser incierto.
+- **Pedidos:** crea pedidos y selecciónalos en la lista filtrable para consultar
+  sus datos, progreso e historial cronológico en una ficha única. Desde ella
+  puedes asignar o cambiar repartidor mientras siga pendiente/asignado, y
+  actualizarlo a los estados permitidos por B. El reparto no se asigna
+  automáticamente al crear el pedido. La eliminación de pedidos/transacciones
+  existentes sigue disponible desde la ficha y el historial.
+- La vista de pedidos es responsive; transacciones, ráfagas e historial de
+  auditoría permanecen disponibles en el panel plegable. La cancelación se
+  representa como interrumpida, nunca como una entrega completada.
+- **Transacciones:** el panel separa el registro, la ráfaga y el historial en
+  tarjetas responsive. Al registrar una transacción, el formulario se limpia
+  para la siguiente operación. La ráfaga reutiliza esos datos, es secuencial y
+  limitada a 1–50 envíos, con un intervalo configurable de 100–10000 ms; si
+  ocurre un error no reintenta solicitudes cuyo resultado podría ser incierto.
 - Las respuestas muestran los identificadores de instancia A/B/C cuando los
   servicios los entregan. Para registros antiguos, el nodo que los creó no se
   inventa ni se reconstruye si no está persistido.

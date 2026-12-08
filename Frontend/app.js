@@ -9,6 +9,21 @@ const API = {
 };
 
 const REPARTIDORES = ["Carlos Muñoz", "Valentina Soto", "Matías Paredes"];
+const DELIVERY_STATES = ["pendiente", "asignada", "en_camino", "entregada"];
+const VALID_DELIVERY_TRANSITIONS = {
+  pendiente: ["asignada", "cancelada"],
+  asignada: ["en_camino", "cancelada"],
+  en_camino: ["entregada", "cancelada"],
+  entregada: [],
+  cancelada: []
+};
+const DELIVERY_STATE_LABELS = {
+  pendiente: "Pendiente",
+  asignada: "Asignada",
+  en_camino: "En camino",
+  entregada: "Entregada",
+  cancelada: "Cancelada"
+};
 const titles = {
   monitoreo: ["Monitoreo de Infraestructura", "Estado en tiempo real de balanceadores, microservicios y réplicas de BD"],
   pedidos: ["Pedidos y Transacciones", "Operaciones de negocio coordinadas por Gateway (TS) y Dominio (Python)"],
@@ -18,6 +33,9 @@ const titles = {
 let infraGroups = [];
 let orders = [];
 let auditLogs = [];
+let selectedOrderId = null;
+let deliveryHistory = [];
+let deliveryHistoryError = "";
 let orderProcessors = new Map();
 let activeAInstance = "—";
 let activeBInstance = "—";
@@ -228,53 +246,208 @@ function appendSystemEvents(events, errors) {
   return systemRecords;
 }
 
+function deliveryStatusLabel(status) {
+  const normalized = String(status || "").toLowerCase();
+  return DELIVERY_STATE_LABELS[normalized] || normalized || "Estado desconocido";
+}
+
+function deliveryStatusClass(status) {
+  if (status === "entregada") return "online";
+  if (status === "cancelada") return "down";
+  if (status === "asignada" || status === "en_camino") return "primary";
+  return "warning";
+}
+
+function renderDeliveryProgress(status) {
+  const cancelled = status === "cancelada";
+  const lastRecordedState = [...deliveryHistory].reverse()
+    .map(item => String(item.estado || "").toLowerCase())
+    .find(state => state !== "cancelada" && DELIVERY_STATES.includes(state));
+  const currentIndex = cancelled
+    ? Math.max(0, DELIVERY_STATES.indexOf(lastRecordedState || "pendiente"))
+    : Math.max(0, DELIVERY_STATES.indexOf(status));
+  const progress = Math.round((currentIndex / (DELIVERY_STATES.length - 1)) * 100);
+  const steps = DELIVERY_STATES.map((state, index) => {
+    let stepClass = "upcoming";
+    if (cancelled) {
+      if (index < currentIndex) stepClass = "complete";
+      else if (index === currentIndex) stepClass = "interrupted";
+    } else if (index < currentIndex || status === "entregada") {
+      stepClass = "complete";
+    } else if (index === currentIndex) {
+      stepClass = "current";
+    }
+    return `<li class="progress-step ${stepClass}" ${stepClass === "current" ? 'aria-current="step"' : ""}>
+      <span class="progress-marker">${stepClass === "complete" ? "✓" : index + 1}</span>
+      <span>${deliveryStatusLabel(state)}</span>
+    </li>`;
+  }).join("");
+  return `
+    <div class="delivery-progress ${cancelled ? "is-cancelled" : ""}">
+      <div class="progress-track" aria-hidden="true"><span style="width:${progress}%"></span></div>
+      <ol class="progress-steps">${steps}</ol>
+      ${cancelled ? '<p class="cancelled-note">Entrega cancelada; no se considera completada.</p>' : ""}
+    </div>`;
+}
+
+function renderDeliveryHistory(orderId) {
+  const stateEvents = deliveryHistory.map(item => ({
+    time: item.fecha,
+    title: `Estado: ${deliveryStatusLabel(item.estado)}`,
+    detail: "",
+    kind: "state"
+  }));
+  const assignmentEvents = auditLogs
+    .filter(log => log.transactionId === orderId && /^REPARTIDOR_(ASIGNADO|REASIGNADO)$/.test(String(log.type).toUpperCase()))
+    .map(log => {
+      const eventType = String(log.type).toUpperCase();
+      return {
+        time: log.time,
+        title: eventType === "REPARTIDOR_REASIGNADO" ? "Repartidor cambiado" : "Repartidor asignado",
+        detail: log.detail,
+        kind: "audit"
+      };
+    });
+  const events = [...stateEvents, ...assignmentEvents]
+    .sort((left, right) => new Date(left.time || 0) - new Date(right.time || 0));
+  if (!events.length) return '<p class="empty-state">Todavía no hay movimientos de seguimiento.</p>';
+  return `<ol class="history-list">${events.map(item => `
+    <li class="history-item ${item.kind}">
+      <span class="history-marker" aria-hidden="true"></span>
+      <div class="history-content">
+        <div class="history-heading">
+          <strong>${escapeHtml(item.title)}</strong>
+          <time>${escapeHtml(formatDate(item.time))}</time>
+        </div>
+        ${item.detail ? `<p>${escapeHtml(item.detail)}</p>` : ""}
+      </div>
+    </li>`).join("")}</ol>`;
+}
+
+function renderSelectedOrder() {
+  const empty = document.getElementById("order-empty");
+  const detail = document.getElementById("order-detail-content");
+  const order = orders.find(item => String(item.pedido_id) === selectedOrderId);
+  if (!order) {
+    empty.classList.remove("hidden");
+    detail.classList.add("hidden");
+    return;
+  }
+
+  const id = String(order.pedido_id);
+  const state = String(order.estado || "pendiente").toLowerCase();
+  const transitions = VALID_DELIVERY_TRANSITIONS[state] || [];
+  const canAssign = state === "pendiente" || state === "asignada";
+  const couriers = [...new Set([...REPARTIDORES, order.repartidor].filter(Boolean))];
+  const courierOptions = [
+    `<option value="" disabled ${order.repartidor ? "" : "selected"}>Selecciona repartidor</option>`,
+    ...couriers.map(name => `<option value="${escapeHtml(name)}" ${name === order.repartidor ? "selected" : ""}>${escapeHtml(name)}</option>`)
+  ].join("");
+  const assignmentControl = canAssign
+    ? `<form id="delivery-assign-form" class="delivery-control-form">
+        <label for="selected-repartidor">${state === "asignada" ? "Cambiar repartidor" : "Asignar repartidor"}</label>
+        <div class="control-action-row">
+          <select id="selected-repartidor" required>${courierOptions}</select>
+          <button type="submit" class="btn btn-primary" id="assign-courier-button">
+            ${state === "asignada" ? "Guardar cambio" : "Asignar"}
+          </button>
+        </div>
+      </form>`
+    : `<div class="delivery-control-note">La asignación queda cerrada cuando el pedido inicia el reparto.</div>`;
+  const stateOptions = transitions.length
+    ? transitions.map(next => `<option value="${next}">${deliveryStatusLabel(next)}</option>`).join("")
+    : '<option value="" selected disabled>Sin cambios disponibles</option>';
+
+  empty.classList.add("hidden");
+  detail.classList.remove("hidden");
+  detail.innerHTML = `
+    <div class="delivery-detail-header">
+      <div>
+        <p class="eyebrow">Pedido seleccionado</p>
+        <h3>${escapeHtml(order.cliente || "Cliente sin nombre")}</h3>
+        <code class="order-id">${escapeHtml(id)}</code>
+      </div>
+      <span class="status-badge ${deliveryStatusClass(state)}">${escapeHtml(deliveryStatusLabel(state))}</span>
+    </div>
+    <div class="order-facts">
+      <div><span>Dirección</span><strong>${escapeHtml(order.direccion || "—")}</strong></div>
+      <div><span>Descripción</span><strong>${escapeHtml(order.descripcion || "—")}</strong></div>
+      <div><span>Repartidor</span><strong>${escapeHtml(order.repartidor || "Sin asignar")}</strong></div>
+      <div><span>Estado actual</span><strong>${escapeHtml(deliveryStatusLabel(state))}</strong></div>
+    </div>
+    <section class="progress-section" aria-label="Progreso de la entrega">
+      <div class="section-heading compact-heading">
+        <h4>Progreso</h4>
+        ${state === "cancelada" ? '<span class="status-badge down">Cancelada</span>' : ""}
+      </div>
+      ${renderDeliveryProgress(state)}
+    </section>
+    <section class="delivery-controls" aria-label="Acciones del pedido">
+      ${assignmentControl}
+      <form id="delivery-state-form" class="delivery-control-form">
+        <label for="delivery-next-state">Actualizar estado</label>
+        <div class="control-action-row">
+          <select id="delivery-next-state" ${transitions.length ? "required" : "disabled"}>${stateOptions}</select>
+          <button type="submit" class="btn btn-primary" ${transitions.length ? "" : "disabled"}>Actualizar</button>
+        </div>
+      </form>
+    </section>
+    <section class="delivery-history-section">
+      <div class="section-heading compact-heading">
+        <div>
+          <h4>Seguimiento e historial</h4>
+          <p class="card-desc">Cambios de estado y registros de asignación, en orden cronológico.</p>
+        </div>
+        <button type="button" class="btn btn-small btn-secondary" data-action="refresh-history">Actualizar</button>
+      </div>
+      ${deliveryHistoryError ? `<p class="inline-error">${escapeHtml(deliveryHistoryError)}</p>` : ""}
+      ${renderDeliveryHistory(id)}
+    </section>
+    <div class="delivery-detail-footer">
+      <span class="kpi-sub">Los cambios de estado permitidos se validan en el servicio de pedidos.</span>
+      <button type="button" class="btn btn-outline-danger" data-action="delete-order">Eliminar pedido</button>
+    </div>`;
+
+  const courierSelect = document.getElementById("selected-repartidor");
+  if (courierSelect) {
+    const assignButton = document.getElementById("assign-courier-button");
+    const updateAssignButton = () => {
+      assignButton.disabled = !courierSelect.value || courierSelect.value === order.repartidor;
+    };
+    updateAssignButton();
+    courierSelect.addEventListener("change", updateAssignButton);
+  }
+}
+
 function renderOrders(filterText = document.getElementById("order-search").value) {
   const query = filterText.trim().toLocaleLowerCase("es-CL");
   const filtered = orders.filter(order =>
-    [order.pedido_id, order.cliente, order.repartidor, order.estado]
+    [order.pedido_id, order.cliente, order.direccion, order.descripcion, order.repartidor, deliveryStatusLabel(order.estado)]
       .some(value => String(value || "").toLocaleLowerCase("es-CL").includes(query))
   );
-  document.getElementById("orders-tbody").innerHTML = filtered.map(order => {
-    const id = String(order.pedido_id || "");
-    const state = String(order.estado || "desconocido").toLowerCase();
-    const statusClass = ["entregada", "entregado"].includes(state)
-      ? "online"
-      : ["asignada", "en_camino"].includes(state)
-        ? "primary"
-        : state === "cancelada"
-          ? "down"
-          : "warning";
-    const processor = orderProcessors.get(id) || "No disponible";
-    const assignControl = state === "pendiente"
-      ? `<select class="search-input assign-picker" aria-label="Repartidor para ${escapeHtml(id)}">
-           ${REPARTIDORES.map(name => `<option>${escapeHtml(name)}</option>`).join("")}
-         </select>
-         <button class="btn btn-small btn-primary" data-action="assign" data-id="${escapeHtml(id)}">Asignar</button>`
-      : "";
-    const nextState = state === "asignada" ? "en_camino" : state === "en_camino" ? "entregada" : "";
-    const updateControl = [
-      nextState
-        ? `<button class="btn btn-small btn-outline-warning" data-action="state" data-id="${escapeHtml(id)}" data-state="${nextState}">Marcar ${nextState.replace("_", " ")}</button>`
-        : "",
-      ["pendiente", "asignada", "en_camino"].includes(state)
-        ? `<button class="btn btn-small btn-outline-danger" data-action="state" data-id="${escapeHtml(id)}" data-state="cancelada">Cancelar</button>`
-        : ""
-    ].join("");
-    return `
-      <tr>
-        <td><strong>${escapeHtml(id)}</strong></td>
-        <td>${escapeHtml(order.cliente || "—")}</td>
-        <td>${escapeHtml(order.repartidor || "Sin asignar")}</td>
-        <td><code>${escapeHtml(processor)}</code></td>
-        <td><span class="status-badge ${statusClass}">${escapeHtml(state)}</span></td>
-        <td class="table-actions">
-          ${assignControl}
-          <button class="btn btn-small btn-outline-warning" data-action="track" data-id="${escapeHtml(id)}">Seguimiento</button>
-          ${updateControl}
-          <button class="btn btn-small btn-outline-danger" data-action="delete" data-id="${escapeHtml(id)}">Eliminar</button>
-        </td>
-      </tr>`;
-  }).join("");
+  const orderList = document.getElementById("order-list");
+  document.getElementById("order-count").textContent = `${orders.length} ${orders.length === 1 ? "pedido" : "pedidos"}`;
+  if (!orders.some(order => String(order.pedido_id) === selectedOrderId)) {
+    selectedOrderId = orders.length ? String(orders[0].pedido_id) : null;
+    deliveryHistory = [];
+    deliveryHistoryError = "";
+  }
+  orderList.innerHTML = filtered.length
+    ? filtered.map(order => {
+      const id = String(order.pedido_id || "");
+      const state = String(order.estado || "pendiente").toLowerCase();
+      return `<button type="button" class="order-list-item ${id === selectedOrderId ? "selected" : ""}"
+          data-order-id="${escapeHtml(id)}" role="option" aria-selected="${id === selectedOrderId}">
+        <span class="order-list-main">
+          <strong>${escapeHtml(order.cliente || "Cliente sin nombre")}</strong>
+          <small>${escapeHtml(order.direccion || "Sin dirección")}</small>
+          <code>${escapeHtml(id)}</code>
+        </span>
+        <span class="status-badge ${deliveryStatusClass(state)}">${escapeHtml(deliveryStatusLabel(state))}</span>
+      </button>`;
+    }).join("")
+    : `<p class="empty-state">${orders.length ? "No hay pedidos que coincidan con la búsqueda." : "Aún no hay pedidos registrados."}</p>`;
+  renderSelectedOrder();
 }
 
 function renderAudit() {
@@ -299,18 +472,24 @@ function renderAudit() {
 }
 
 function renderTransactions() {
-  const records = auditLogs.filter(log => log.category === "TX" && log.transactionId);
-  document.getElementById("transactions-tbody").innerHTML = records.map(log => `
-    <tr>
-      <td>${escapeHtml(formatDate(log.time))}</td>
-      <td><strong>${escapeHtml(log.transactionId)}</strong></td>
-      <td>${escapeHtml(log.type)}</td>
-      <td>${escapeHtml(log.detail)}</td>
-      <td>${escapeHtml(log.source)}</td>
-      <td class="table-actions">
-        <button class="btn btn-small btn-outline-danger" data-action="delete-transaction" data-id="${escapeHtml(log.transactionId)}">Eliminar</button>
-      </td>
-    </tr>`).join("");
+  const records = auditLogs.filter(log =>
+    log.transactionId && /^TRANSACCION_/i.test(String(log.type))
+  );
+  document.getElementById("transaction-count").textContent =
+    `${records.length} ${records.length === 1 ? "movimiento" : "movimientos"}`;
+  document.getElementById("transactions-tbody").innerHTML = records.length
+    ? records.map(log => `
+      <tr>
+        <td>${escapeHtml(formatDate(log.time))}</td>
+        <td><strong>${escapeHtml(log.transactionId)}</strong></td>
+        <td>${escapeHtml(log.type)}</td>
+        <td>${escapeHtml(log.detail)}</td>
+        <td>${escapeHtml(log.source)}</td>
+        <td class="table-actions">
+          <button class="btn btn-small btn-outline-danger" data-action="delete-transaction" data-id="${escapeHtml(log.transactionId)}">Eliminar</button>
+        </td>
+      </tr>`).join("")
+    : '<tr><td class="table-empty" colspan="6">Todavía no hay transacciones en la auditoría.</td></tr>';
 }
 
 function formatDate(value) {
@@ -343,6 +522,24 @@ async function loadOrders() {
   const { payload } = await request(API.orders);
   orders = Array.isArray(payload) ? payload : Array.isArray(payload.pedidos) ? payload.pedidos : [];
   renderOrders();
+  if (selectedOrderId) await loadDeliveryHistory(selectedOrderId);
+}
+
+async function loadDeliveryHistory(orderId) {
+  if (!orderId) return;
+  deliveryHistory = [];
+  deliveryHistoryError = "";
+  renderSelectedOrder();
+  try {
+    const { payload } = await request(`${API.delivery}/${encodeURIComponent(orderId)}`);
+    if (selectedOrderId !== orderId) return;
+    deliveryHistory = Array.isArray(payload.historial) ? payload.historial : [];
+    renderSelectedOrder();
+  } catch (error) {
+    if (selectedOrderId !== orderId) return;
+    deliveryHistoryError = error.message || "No se pudo consultar el seguimiento.";
+    renderSelectedOrder();
+  }
 }
 
 async function loadAudit() {
@@ -354,6 +551,7 @@ async function loadAudit() {
     .slice(0, 1000);
   renderAudit();
   renderTransactions();
+  renderSelectedOrder();
 }
 
 async function refreshAll() {
@@ -413,7 +611,6 @@ async function createOrder(event) {
   const form = event.currentTarget;
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
-  const repartidor = document.getElementById("repartidor").value;
   let pedido;
   try {
     const result = await request(API.orders, {
@@ -427,21 +624,13 @@ async function createOrder(event) {
     pedido = result.payload.pedido;
     if (!pedido?.pedido_id) throw new Error("El gateway no devolvió el identificador del pedido.");
     orderProcessors.set(pedido.pedido_id, result.response.headers.get("X-Modulo-B-Instance") || "No disponible");
-    let assignmentMessage = "";
-    let assignmentResult;
-    try {
-      assignmentResult = await request(API.assign, {
-        method: "POST",
-        body: JSON.stringify({ pedido_id: pedido.pedido_id, repartidor })
-      });
-      assignmentMessage = ` Repartidor ${repartidor} asignado.`;
-    } catch (error) {
-      assignmentMessage = ` El pedido se creó, pero no se pudo asignar el repartidor: ${error.message}`;
-    }
+    selectedOrderId = String(pedido.pedido_id);
+    deliveryHistory = [];
+    deliveryHistoryError = "";
     form.reset();
     const refreshErrors = await reloadOrderAndAudit();
     const refreshMessage = refreshErrors.length ? ` No se pudieron actualizar las vistas: ${refreshErrors.join(" · ")}` : "";
-    showAlert(`Pedido ${pedido.pedido_id} creado.${assignmentMessage} ${processorSummary(result.response)}${assignmentResult ? ` · Asignación: ${processorSummary(assignmentResult.response)}` : ""}${refreshMessage}`, assignmentMessage || refreshErrors.length ? "warning" : "info");
+    showAlert(`Pedido ${pedido.pedido_id} creado y seleccionado. Asígnale un repartidor desde su ficha. ${processorSummary(result.response)}${refreshMessage}`, refreshErrors.length ? "warning" : "info");
   } catch (error) {
     showAlert(`No se pudo crear el pedido: ${error.message}`, "danger");
   } finally {
@@ -464,14 +653,17 @@ function transactionPayload(suffix = "") {
 
 async function createTransaction(event) {
   event.preventDefault();
-  const button = event.currentTarget.querySelector('button[type="submit"]');
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  const transaction = transactionPayload();
   button.disabled = true;
   try {
     const { payload, response } = await request(API.transactions, {
       method: "POST",
-      body: JSON.stringify(transactionPayload())
+      body: JSON.stringify(transaction)
     });
     const id = payload.transaccion?.transaccion_id || "sin identificador";
+    form.reset();
     let auditWarning = "";
     try {
       await loadAudit();
@@ -539,51 +731,113 @@ async function generateBurst(event) {
   }
 }
 
+async function assignSelectedOrder(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  const orderId = selectedOrderId;
+  const repartidor = document.getElementById("selected-repartidor").value;
+  if (!orderId || !repartidor) return;
+  button.disabled = true;
+  try {
+    const result = await request(API.assign, {
+      method: "POST",
+      body: JSON.stringify({ pedido_id: orderId, repartidor })
+    });
+    const reassigned = result.payload.entrega?.reasignado === true;
+    const refreshErrors = await reloadOrderAndAudit();
+    const refreshMessage = refreshErrors.length ? ` Error al actualizar las vistas: ${refreshErrors.join(" · ")}` : "";
+    showAlert(
+      `${reassigned ? "Repartidor cambiado" : "Repartidor asignado"} al pedido ${orderId}: ${repartidor}. ${processorSummary(result.response)}${refreshMessage}`,
+      refreshErrors.length ? "warning" : "info"
+    );
+  } catch (error) {
+    showAlert(`No se pudo asignar o cambiar el repartidor del pedido ${orderId}: ${error.message}`, "danger");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function updateSelectedOrderState(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  const orderId = selectedOrderId;
+  const state = document.getElementById("delivery-next-state").value;
+  if (!orderId || !state) return;
+  button.disabled = true;
+  try {
+    const result = await request(`${API.delivery}/${encodeURIComponent(orderId)}/estado`, {
+      method: "PATCH",
+      body: JSON.stringify({ estado: state })
+    });
+    const refreshErrors = await reloadOrderAndAudit();
+    const refreshMessage = refreshErrors.length ? ` Error al actualizar las vistas: ${refreshErrors.join(" · ")}` : "";
+    showAlert(`Estado del pedido ${orderId} actualizado a ${deliveryStatusLabel(state)}. ${processorSummary(result.response)}${refreshMessage}`, refreshErrors.length ? "warning" : "info");
+  } catch (error) {
+    showAlert(`No se pudo actualizar el estado del pedido ${orderId}: ${error.message}`, "danger");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function handleOrderSelect(event) {
+  const button = event.target.closest("button[data-order-id]");
+  if (!button) return;
+  selectedOrderId = button.dataset.orderId;
+  deliveryHistory = [];
+  deliveryHistoryError = "";
+  renderOrders();
+  loadDeliveryHistory(selectedOrderId);
+}
+
+function handleOrderDetailAction(event) {
+  const button = event.target.closest("button[data-action]");
+  if (!button) return;
+  const { action } = button.dataset;
+  if (action === "refresh-history") {
+    button.disabled = true;
+    loadDeliveryHistory(selectedOrderId).finally(() => { button.disabled = false; });
+  } else if (action === "delete-order") {
+    deleteSelectedOrder(button);
+  }
+}
+
+async function deleteSelectedOrder(button) {
+  const id = selectedOrderId;
+  if (!id || !window.confirm(`¿Eliminar la transacción ${id}, el pedido asociado y sus auditorías?`)) return;
+  button.disabled = true;
+  try {
+    const result = await request(`${API.removeTransaction}/${encodeURIComponent(id)}`, { method: "DELETE" });
+    orderProcessors.delete(id);
+    selectedOrderId = null;
+    const refreshErrors = await reloadOrderAndAudit();
+    const refreshMessage = refreshErrors.length ? ` Error al actualizar las vistas: ${refreshErrors.join(" · ")}` : "";
+    showAlert(`Pedido ${id}, transacción asociada y auditorías eliminados. ${processorSummary(result.response)}${refreshMessage}`, refreshErrors.length ? "warning" : "info");
+  } catch (error) {
+    showAlert(`No se pudo eliminar el pedido ${id}: ${error.message}`, "danger");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function handleOrderAction(event) {
   const button = event.target.closest("button[data-action]");
   if (!button) return;
   const { action, id } = button.dataset;
-  if (!id) return;
+  if (action !== "delete-transaction" || !id) return;
 
   button.disabled = true;
   try {
-    let operationResponse;
-    let operationMessage;
-    if (action === "assign") {
-      const row = button.closest("tr");
-      const repartidor = row.querySelector(".assign-picker").value;
-      const result = await request(API.assign, {
-        method: "POST",
-        body: JSON.stringify({ pedido_id: id, repartidor })
-      });
-      operationResponse = result.response;
-      operationMessage = `Repartidor ${repartidor} asignado al pedido ${id}.`;
-    } else if (action === "state") {
-      const result = await request(`${API.delivery}/${encodeURIComponent(id)}/estado`, {
-        method: "PATCH",
-        body: JSON.stringify({ estado: button.dataset.state })
-      });
-      operationResponse = result.response;
-      operationMessage = `Estado del pedido ${id} actualizado.`;
-    } else if (action === "track") {
-      const { payload, response } = await request(`${API.delivery}/${encodeURIComponent(id)}`);
-      const history = (payload.historial || [])
-        .map(item => `${item.estado} (${formatDate(item.fecha)})`)
-        .join(" → ");
-      operationResponse = response;
-      operationMessage = `Seguimiento ${id}: ${payload.estado_actual || "sin estado"}. ${history || "Sin historial."}`;
-    } else if (action === "delete" || action === "delete-transaction") {
-      if (!window.confirm(`¿Eliminar la transacción ${id}, el pedido asociado y sus auditorías?`)) return;
-      const result = await request(`${API.removeTransaction}/${encodeURIComponent(id)}`, { method: "DELETE" });
-      operationResponse = result.response;
-      orderProcessors.delete(id);
-      operationMessage = `Transacción ${id}, pedido asociado y auditorías eliminados.`;
-    }
-    const refreshErrors = action === "track" ? [] : await reloadOrderAndAudit();
+    if (!window.confirm(`¿Eliminar la transacción ${id}, el pedido asociado y sus auditorías?`)) return;
+    const result = await request(`${API.removeTransaction}/${encodeURIComponent(id)}`, { method: "DELETE" });
+    orderProcessors.delete(id);
+    if (selectedOrderId === id) selectedOrderId = null;
+    const refreshErrors = await reloadOrderAndAudit();
     const refreshMessage = refreshErrors.length ? ` Error al actualizar las vistas: ${refreshErrors.join(" · ")}` : "";
-    showAlert(`${operationMessage} ${processorSummary(operationResponse)}${refreshMessage}`, refreshErrors.length ? "warning" : "info");
+    showAlert(`Transacción ${id}, pedido asociado y auditorías eliminados. ${processorSummary(result.response)}${refreshMessage}`, refreshErrors.length ? "warning" : "info");
   } catch (error) {
-    showAlert(`No se pudo completar la operación para ${id}: ${error.message}`, "danger");
+    showAlert(`No se pudo eliminar la transacción ${id}: ${error.message}`, "danger");
   } finally {
     button.disabled = false;
   }
@@ -605,7 +859,12 @@ document.getElementById("btn-refresh").addEventListener("click", refreshAll);
 document.getElementById("order-form").addEventListener("submit", createOrder);
 document.getElementById("transaction-form").addEventListener("submit", createTransaction);
 document.getElementById("burst-form").addEventListener("submit", generateBurst);
-document.getElementById("orders-tbody").addEventListener("click", handleOrderAction);
+document.getElementById("order-list").addEventListener("click", handleOrderSelect);
+document.getElementById("order-detail-content").addEventListener("click", handleOrderDetailAction);
+document.getElementById("order-detail-content").addEventListener("submit", event => {
+  if (event.target.id === "delivery-assign-form") assignSelectedOrder(event);
+  if (event.target.id === "delivery-state-form") updateSelectedOrderState(event);
+});
 document.getElementById("transactions-tbody").addEventListener("click", handleOrderAction);
 document.getElementById("order-search").addEventListener("input", event => renderOrders(event.target.value));
 document.getElementById("audit-filter-type").addEventListener("change", renderAudit);

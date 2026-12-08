@@ -60,6 +60,11 @@ router.post('/api/entregas/asignar', async (req: Request, res: Response) => {
       });
     }
 
+    const reasignado =
+      typeof dataB === 'object' &&
+      dataB !== null &&
+      'reasignado' in dataB &&
+      dataB.reasignado === true;
     const payloadHash = crypto
       .createHash('sha256')
       .update(JSON.stringify(asignacion))
@@ -70,8 +75,8 @@ router.post('/api/entregas/asignar', async (req: Request, res: Response) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         transaccion_id: asignacion.pedido_id,
-        descripcion: `Repartidor asignado: ${asignacion.repartidor}`,
-        evento: 'REPARTIDOR_ASIGNADO',
+        descripcion: `Repartidor ${reasignado ? 'cambiado' : 'asignado'}: ${asignacion.repartidor}`,
+        evento: reasignado ? 'REPARTIDOR_REASIGNADO' : 'REPARTIDOR_ASIGNADO',
         origen_ip: origenIp,
         payload_hash: payloadHash
       })
