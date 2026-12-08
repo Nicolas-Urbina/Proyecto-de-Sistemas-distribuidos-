@@ -14,6 +14,7 @@ import (
 var (
 	coleccionesAuditoria []*mongo.Collection
 	clientesMongo        []*mongo.Client
+	clientesMongoEstado  []*mongo.Client
 )
 
 func conectarMongo(uris []string, nombreDB string) error {
@@ -65,6 +66,44 @@ func conectarMongo(uris []string, nombreDB string) error {
 	clientesMongo = conectados
 	coleccionesAuditoria = colecciones
 	fmt.Printf("[OK] Conectado a %d shards lógicos de MongoDB.\n", len(clientesMongo))
+	return nil
+}
+
+func conectarMongoEstado(uris []string) error {
+	if len(uris) != 2 {
+		return fmt.Errorf("se requieren conexiones de monitoreo para ambos Replica Sets")
+	}
+
+	conectados := make([]*mongo.Client, 0, len(uris))
+	for indice, uri := range uris {
+		contexto, cancelar := context.WithTimeout(context.Background(), 8*time.Second)
+		cliente, err := mongo.Connect(
+			contexto,
+			options.Client().
+				ApplyURI(uri).
+				SetServerSelectionTimeout(5*time.Second),
+		)
+		if err == nil {
+			err = cliente.Ping(contexto, nil)
+		}
+		cancelar()
+
+		if err != nil {
+			if cliente != nil {
+				contextoCierre, cancelarCierre := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = cliente.Disconnect(contextoCierre)
+				cancelarCierre()
+			}
+			for _, clienteConectado := range conectados {
+				contextoCierre, cancelarCierre := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = clienteConectado.Disconnect(contextoCierre)
+				cancelarCierre()
+			}
+			return fmt.Errorf("no se pudo inicializar la conexión de monitoreo del Replica Set %d: %w", indice, err)
+		}
+		conectados = append(conectados, cliente)
+	}
+	clientesMongoEstado = conectados
 	return nil
 }
 

@@ -1,4 +1,5 @@
 import logging
+import socket
 
 from fastapi import FastAPI
 from sqlalchemy import create_engine, text
@@ -12,6 +13,12 @@ from .routes.health import router as salud_router
 
 logger = logging.getLogger(__name__)
 app = FastAPI()
+
+@app.middleware("http")
+async def identificar_instancia(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Instance-ID"] = socket.gethostname()
+    return response
 
 registrar_manejadores_excepciones(app)
 app.include_router(pedidos_router)

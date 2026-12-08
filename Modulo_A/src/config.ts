@@ -7,3 +7,4 @@ export const MODULO_B_ESTADO_URL = process.env.MODULO_B_ESTADO_URL || 'http://mo
 export const MODULO_B_SEGUIMIENTO_URL = process.env.MODULO_B_SEGUIMIENTO_URL || 'http://modulo-b:5000/pedidos';
 export const MODULO_B_CANCELAR_URL = process.env.MODULO_B_CANCELAR_URL || 'http://modulo-b:5000/transacciones';
 export const MODULO_C_URL = process.env.MODULO_C_URL || 'http://modulo-c:6001/auditoria';
+export const MODULO_MONITOR_URL = process.env.MODULO_MONITOR_URL || 'http://cluster-monitor:9000/snapshot';

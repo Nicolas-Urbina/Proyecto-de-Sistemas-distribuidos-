@@ -68,3 +68,37 @@ func TestCargarMongoURIsCargaLosDosShards(t *testing.T) {
 		t.Fatalf("URIs inesperadas: %#v", uris)
 	}
 }
+
+func TestCargarMongoURIsMonitoreoRequiereLosDosReplicaSets(t *testing.T) {
+	primaria := filepath.Join(t.TempDir(), "mongo-status-rs0")
+	secundaria := filepath.Join(t.TempDir(), "mongo-status-rs1")
+	if err := os.WriteFile(primaria, []byte(" mongodb://monitor-rs0 \n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secundaria, []byte(" mongodb://monitor-rs1 \n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MONGO_STATUS_URI_FILE", primaria)
+	t.Setenv("MONGO_STATUS_URI_SECONDARY_FILE", secundaria)
+
+	uris, err := cargarMongoURIsMonitoreo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(uris) != 2 || uris[0] != "mongodb://monitor-rs0" || uris[1] != "mongodb://monitor-rs1" {
+		t.Fatalf("URIs inesperadas: %#v", uris)
+	}
+}
+
+func TestCargarMongoURIsMonitoreoRechazaConfiguracionIncompleta(t *testing.T) {
+	ruta := filepath.Join(t.TempDir(), "mongo-status-rs0")
+	if err := os.WriteFile(ruta, []byte("mongodb://monitor-rs0"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MONGO_STATUS_URI_FILE", ruta)
+	t.Setenv("MONGO_STATUS_URI_SECONDARY_FILE", "")
+
+	if _, err := cargarMongoURIsMonitoreo(); err == nil {
+		t.Fatal("se esperaba un error cuando falta la URI del segundo Replica Set")
+	}
+}

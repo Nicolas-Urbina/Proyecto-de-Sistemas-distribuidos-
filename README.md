@@ -7,6 +7,8 @@ de cada módulo y tres balanceadores NGINX:
 
 - **NGINX A** es el único punto de entrada de los módulos y publica
   `127.0.0.1:8080`; distribuye hacia A1–A3 en `8080`.
+- **Frontend NGINX** publica `127.0.0.1:8081` y sirve la interfaz existente;
+  las solicitudes `/api` se envían a NGINX A.
 - **NGINX B** distribuye internamente en el puerto `5000` hacia B1–B3.
 - **NGINX C** distribuye internamente en el puerto `6001` hacia C1–C3.
 - B conserva el acceso a PostgreSQL; C conserva el acceso a MongoDB.
@@ -28,9 +30,40 @@ subirse al repositorio. Inicia el stack normal con:
 docker compose up -d --build
 ```
 
-Entre los módulos de aplicación, solamente NGINX A se publica en
-`127.0.0.1:8080`. Ningún puerto de A1–A3, B1–B3, C1–C3, NGINX B, NGINX C ni
+Entre los módulos de aplicación, solamente NGINX A se publica como gateway en
+`127.0.0.1:8080`; la interfaz web se publica por separado en
+`127.0.0.1:8081`. Ningún puerto de A1–A3, B1–B3, C1–C3, NGINX B, NGINX C ni
 los nodos de base de datos se publica directamente en el host.
+
+### Usar el frontend
+
+Abre <http://localhost:8081> después de iniciar Compose. El panel conserva la
+interfaz HTML/CSS/JavaScript existente y obtiene los datos por NGINX A:
+
+- **Monitoreo:** consulta cada 15 segundos el estado de A/B/C, NGINX/HAProxy,
+  miembros Patroni, primarios y réplicas MongoDB, eventos de contenedor,
+  cambios de primario y errores; también puedes actualizar manualmente. El
+  estado `streaming` de Patroni se muestra como una réplica disponible.
+- **Pedidos:** crea pedidos, asigna repartidores, consulta seguimiento, avanza
+  estados permitidos por B y elimina el pedido/transacción con sus auditorías.
+- **Transacciones:** registra transacciones y consulta el historial persistido
+  de auditoría. La ráfaga es secuencial y limitada a 1–50 envíos, con un
+  intervalo configurable de 100–10000 ms; detenerse ante un error no reintenta
+  solicitudes cuyo resultado podría ser incierto.
+- Las respuestas muestran los identificadores de instancia A/B/C cuando los
+  servicios los entregan. Para registros antiguos, el nodo que los creó no se
+  inventa ni se reconstruye si no está persistido.
+
+El monitor consulta Docker mediante un proxy interno de solo lectura
+(endpoints de contenedores y eventos; `POST` deshabilitado), consulta roles
+PostgreSQL a través de la API REST interna de Patroni y obtiene la topología
+MongoDB por el endpoint de estado del Módulo C. El proxy y el monitor no
+publican puertos en el host; el navegador no recibe acceso al Docker Socket ni
+credenciales. Módulo C consulta el estado de MongoDB con una cuenta separada
+que solo tiene el rol `clusterMonitor`; sus URI se guardan en un volumen Docker
+privado distinto de las credenciales de escritura de auditoría. Los eventos
+Docker se consultan en una ventana reciente y los cambios de primario se
+detectan mientras el monitor está activo.
 
 Para comprobar estado y logs:
 

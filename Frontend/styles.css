@@ -179,6 +179,7 @@ body {
 
 .topbar-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
@@ -440,6 +441,7 @@ body {
   color: #34d399;
 }
 .status-dot.online { background-color: var(--green); }
+.status-dot.down { background-color: var(--red); }
 
 .status-badge.down {
   background-color: var(--red-soft);
@@ -563,6 +565,46 @@ th {
 
 tbody tr:hover {
   background-color: rgba(255, 255, 255, 0.02);
+}
+
+button:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.btn-small {
+  padding: 6px 9px;
+  font-size: 0.76rem;
+  white-space: nowrap;
+}
+
+.table-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 250px;
+}
+
+.assign-picker {
+  min-width: 145px;
+  padding: 6px 8px;
+  font-size: 0.78rem;
+}
+
+.transaction-card,
+.transaction-history-card {
+  margin-top: 20px;
+}
+
+.transaction-fields {
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+}
+
+.burst-form {
+  border-top: 1px solid var(--border-color);
+  margin-top: 18px;
+  padding-top: 16px;
 }
 
 @media (max-width: 960px) {

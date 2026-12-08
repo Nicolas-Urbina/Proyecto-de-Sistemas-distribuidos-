@@ -32,10 +32,10 @@
 
       <div class="sidebar-footer">
         <div class="env-badge">
-          <span class="status-dot online"></span>
-          <span>Modo Prototipo (Mock)</span>
+          <span id="connection-dot" class="status-dot"></span>
+          <span id="connection-label">Conectando al clúster...</span>
         </div>
-        <p class="endpoint-hint">Gateway: <code>localhost:8080</code></p>
+        <p class="endpoint-hint">Frontend: <code>localhost:8081</code></p>
       </div>
     </aside>
 
@@ -48,47 +48,47 @@
         </div>
         <div class="topbar-actions">
           <span class="pill-info">Algoritmo: <strong>Round Robin</strong></span>
-          <span class="pill-info" id="health-summary">Nodos activos: <strong>15 / 15</strong></span>
+          <span class="pill-info" id="health-summary">Nodos activos: <strong>—</strong></span>
+          <span class="pill-info" id="request-instances">Última petición: —</span>
         </div>
       </header>
 
-      <!-- Alerta dinámica para simulaciones de failover -->
+      <!-- Alertas operativas y resultados de solicitudes -->
       <div id="alert-banner" class="alert-banner hidden"></div>
 
       <!-- VISTA 1: MONITOREO -->
       <section id="tab-monitoreo" class="tab-view active">
         <div class="sim-toolbar">
           <div class="sim-info">
-            <strong>Simulador de Resiliencia (Demo)</strong>
-            <span>Prueba visualmente la tolerancia a fallos y el failover automático</span>
+            <strong>Estado operativo del clúster</strong>
+            <span>Indicadores obtenidos de Docker, NGINX, Patroni y MongoDB</span>
           </div>
           <div class="sim-buttons">
-            <button class="btn btn-outline-danger" id="btn-fail-app">Simular caída de instancia (Mod A/B)</button>
-            <button class="btn btn-outline-warning" id="btn-fail-pg">Simular Failover PostgreSQL (Patroni)</button>
-            <button class="btn btn-primary" id="btn-restore">Restaurar Clúster</button>
+            <span id="last-updated" class="kpi-sub">Última actualización: —</span>
+            <button class="btn btn-primary" id="btn-refresh" type="button">Actualizar ahora</button>
           </div>
         </div>
 
         <div class="kpi-grid">
           <div class="kpi-card">
             <span class="kpi-label">Disponibilidad del Sistema</span>
-            <strong class="kpi-value" id="kpi-uptime">99.98%</strong>
-            <span class="kpi-sub">HAProxy Health Checks activos</span>
+            <strong class="kpi-value" id="kpi-uptime">—</strong>
+            <span class="kpi-sub">Instancias y balanceadores disponibles</span>
           </div>
           <div class="kpi-card">
-            <span class="kpi-label">Latencia Promedio</span>
-            <strong class="kpi-value" id="kpi-latency">24 ms</strong>
-            <span class="kpi-sub">Balanceo HTTP / REST</span>
+            <span class="kpi-label">Latencia de Monitoreo</span>
+            <strong class="kpi-value" id="kpi-latency">—</strong>
+            <span class="kpi-sub">Consulta real del monitor</span>
           </div>
           <div class="kpi-card">
             <span class="kpi-label">Primario PostgreSQL 17</span>
-            <strong class="kpi-value accent-blue" id="kpi-pg-primary">PG-Node-1</strong>
-            <span class="kpi-sub">Gestionado por Patroni + etcd</span>
+            <strong class="kpi-value accent-blue" id="kpi-pg-primary">—</strong>
+            <span class="kpi-sub">Gestionado por Patroni</span>
           </div>
           <div class="kpi-card">
             <span class="kpi-label">Primario MongoDB 7</span>
-            <strong class="kpi-value accent-blue" id="kpi-mongo-primary">Mongo-Node-1</strong>
-            <span class="kpi-sub">Replica Set (3 nodos)</span>
+            <strong class="kpi-value accent-blue" id="kpi-mongo-primary">—</strong>
+            <span class="kpi-sub">Primarios de rs0 y rs1</span>
           </div>
         </div>
 
@@ -114,8 +114,8 @@
               </div>
               <div class="form-row">
                 <div class="form-group">
-                  <label for="monto">Monto (CLP)</label>
-                  <input type="number" id="monto" placeholder="25990" min="1000" required />
+                  <label for="descripcion-pedido">Descripción</label>
+                  <input type="text" id="descripcion-pedido" placeholder="Ej: Paquete de documentos" required />
                 </div>
                 <div class="form-group">
                   <label for="repartidor">Repartidor asignado</label>
@@ -132,7 +132,7 @@
 
           <div class="card table-card">
             <div class="card-header-row">
-              <h3>Pedidos Activos y Transacciones</h3>
+              <h3>Pedidos y Entregas</h3>
               <input type="text" id="order-search" class="search-input" placeholder="Buscar por ID, cliente o repartidor..." />
             </div>
             <div class="table-wrapper">
@@ -142,9 +142,9 @@
                     <th>ID</th>
                     <th>Cliente</th>
                     <th>Repartidor</th>
-                    <th>Monto</th>
                     <th>Nodo Procesador</th>
                     <th>Estado</th>
+                    <th>Acciones</th>
                   </tr>
                 </thead>
                 <tbody id="orders-tbody">
@@ -152,6 +152,73 @@
                 </tbody>
               </table>
             </div>
+          </div>
+        </div>
+
+        <div class="card transaction-card">
+          <h3>Registrar Transacción</h3>
+          <p class="card-desc">La operación se procesa mediante A → B y se audita en C.</p>
+          <form id="transaction-form">
+            <div class="form-row transaction-fields">
+              <div class="form-group">
+                <label for="tx-monto">Monto</label>
+                <input type="number" id="tx-monto" min="1" step="0.01" required />
+              </div>
+              <div class="form-group">
+                <label for="tx-moneda">Moneda</label>
+                <input type="text" id="tx-moneda" value="CLP" required />
+              </div>
+              <div class="form-group">
+                <label for="tx-origen">Cuenta origen</label>
+                <input type="text" id="tx-origen" required />
+              </div>
+              <div class="form-group">
+                <label for="tx-destino">Cuenta destino</label>
+                <input type="text" id="tx-destino" required />
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="tx-descripcion">Descripción</label>
+              <input type="text" id="tx-descripcion" required />
+            </div>
+            <button type="submit" class="btn btn-primary">Crear transacción</button>
+          </form>
+          <form id="burst-form" class="burst-form">
+            <div class="form-row">
+              <div class="form-group">
+                <label for="burst-count">Cantidad (1–50)</label>
+                <input type="number" id="burst-count" min="1" max="50" value="5" required />
+              </div>
+              <div class="form-group">
+                <label for="burst-delay">Intervalo entre envíos (ms, mínimo 100)</label>
+                <input type="number" id="burst-delay" min="100" max="10000" value="500" step="100" required />
+              </div>
+            </div>
+            <button type="submit" class="btn btn-outline-warning">Generar ráfaga controlada</button>
+          </form>
+        </div>
+
+        <div class="card table-card transaction-history-card">
+          <div class="card-header-row">
+            <div>
+              <h3>Historial de Transacciones</h3>
+              <p class="card-desc">Registros persistidos y consultados desde la auditoría.</p>
+            </div>
+          </div>
+          <div class="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th>Fecha</th>
+                  <th>ID transacción</th>
+                  <th>Evento</th>
+                  <th>Descripción</th>
+                  <th>Origen</th>
+                  <th>Acciones</th>
+                </tr>
+              </thead>
+              <tbody id="transactions-tbody"></tbody>
+            </table>
           </div>
         </div>
       </section>
@@ -167,8 +234,8 @@
             <div class="filter-bar">
               <select id="audit-filter-type" class="search-input">
                 <option value="ALL">Todos los eventos</option>
-                <option value="TX">Transacciones</option>
-                <option value="FAILOVER">Failover / Salud</option>
+                <option value="TX">Transacciones y pedidos</option>
+                <option value="FAILOVER">Failover y errores</option>
               </select>
               <input type="text" id="audit-search" class="search-input" placeholder="Filtrar logs..." />
             </div>

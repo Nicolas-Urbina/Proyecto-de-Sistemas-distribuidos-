@@ -13,10 +13,13 @@ x-modulo-a: &modulo-a
     MODULO_B_SEGUIMIENTO_URL: http://nginx-b:5000/pedidos
     MODULO_B_CANCELAR_URL: http://nginx-b:5000/transacciones
     MODULO_C_URL: http://nginx-c:6001/api/auditoria
+    MODULO_MONITOR_URL: http://cluster-monitor:9000/snapshot
   depends_on:
     nginx-b:
       condition: service_healthy
     nginx-c:
+      condition: service_healthy
+    cluster-monitor:
       condition: service_healthy
   networks:
     - distributed-network
@@ -72,6 +75,8 @@ x-modulo-c: &modulo-c
     MONGO_DB: auditoria_db
     MONGO_URI_FILE: /run/mongo-client/mongo-uri-rs0
     MONGO_URI_SECONDARY_FILE: /run/mongo-client/mongo-uri-rs1
+    MONGO_STATUS_URI_FILE: /run/mongo-monitor/mongo-uri-rs0
+    MONGO_STATUS_URI_SECONDARY_FILE: /run/mongo-monitor/mongo-uri-rs1
   depends_on:
     mongodb1:
       condition: service_healthy
@@ -91,6 +96,7 @@ x-modulo-c: &modulo-c
       condition: service_completed_successfully
   volumes:
     - mongo-client-secrets:/run/mongo-client:ro
+    - mongo-monitor-secrets:/run/mongo-monitor:ro
   networks:
     - distributed-network
     - mongodb-net
@@ -273,6 +279,80 @@ services:
       retries: 5
       start_period: 5s
 
+  frontend:
+    build:
+      context: ./Frontend
+      dockerfile: Dockerfile
+    ports:
+      - target: 80
+        published: "8081"
+        host_ip: 127.0.0.1
+        protocol: tcp
+    depends_on:
+      nginx-a:
+        condition: service_healthy
+    networks:
+      - distributed-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    environment:
+      CONTAINERS: "1"
+      EVENTS: "1"
+      PING: "1"
+      VERSION: "1"
+      POST: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    expose:
+      - "2375"
+    networks:
+      - docker-monitor-net
+    restart: unless-stopped
+
+  cluster-monitor:
+    build:
+      context: ./infra/monitor
+      dockerfile: Dockerfile
+    environment:
+      DOCKER_API: http://docker-socket-proxy:2375
+      PATRONI_NODES: patroni1,patroni2,patroni3
+      MONGO_CLUSTER_URL: http://nginx-c:6001/cluster
+    expose:
+      - "9000"
+    depends_on:
+      docker-socket-proxy:
+        condition: service_started
+      nginx-c:
+        condition: service_healthy
+    networks:
+      - distributed-network
+      - patroni-postgres-net
+      - docker-monitor-net
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
   nginx-b:
     image: nginx:1.28-alpine
     expose:
@@ -326,6 +406,7 @@ services:
       - mongo-keyfile-data:/run/mongo-keyfile
       - mongo-bootstrap-secrets:/run/mongo-bootstrap
       - mongo-client-secrets:/run/mongo-client
+      - mongo-monitor-secrets:/run/mongo-monitor
       - ./infra/mongodb/create-mongo-secrets.sh:/scripts/create-mongo-secrets.sh:ro
     network_mode: "none"
     restart: "no"
@@ -621,6 +702,9 @@ networks:
   mongodb-net:
     driver: bridge
     internal: true
+  docker-monitor-net:
+    driver: bridge
+    internal: true
 
 volumes:
   mongo-data:
@@ -632,6 +716,7 @@ volumes:
   mongo-keyfile-data:
   mongo-bootstrap-secrets:
   mongo-client-secrets:
+  mongo-monitor-secrets:
   pg-data:
   etcd1-data:
   etcd2-data:

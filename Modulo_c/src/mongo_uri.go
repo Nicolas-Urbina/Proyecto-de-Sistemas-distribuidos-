@@ -32,6 +32,21 @@ func cargarMongoURIs() ([]string, error) {
 	return uris, nil
 }
 
+func cargarMongoURIsMonitoreo() ([]string, error) {
+	primaria, err := cargarMongoURI("MONGO_STATUS_URI_FILE")
+	if err != nil {
+		return nil, err
+	}
+	secundaria, err := cargarMongoURI("MONGO_STATUS_URI_SECONDARY_FILE")
+	if err != nil {
+		return nil, err
+	}
+	if primaria == "" || secundaria == "" {
+		return nil, fmt.Errorf("se requieren las URI de monitoreo de ambos Replica Sets")
+	}
+	return []string{primaria, secundaria}, nil
+}
+
 func cargarMongoURI(variable string) (string, error) {
 	ruta := os.Getenv(variable)
 	if ruta == "" {

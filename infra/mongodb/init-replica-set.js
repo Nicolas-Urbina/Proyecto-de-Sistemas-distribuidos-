@@ -8,8 +8,10 @@ const rootUsername = process.env.MONGO_ROOT_USERNAME;
 const rootPassword = process.env.MONGO_ROOT_PASSWORD;
 const appUsername = process.env.MONGO_APP_USERNAME;
 const appPassword = process.env.MONGO_APP_PASSWORD;
+const monitorUsername = process.env.MONGO_MONITOR_USERNAME;
+const monitorPassword = process.env.MONGO_MONITOR_PASSWORD;
 
-if (!rootUsername || !rootPassword || !appUsername || !appPassword) {
+if (!rootUsername || !rootPassword || !appUsername || !appPassword || !monitorUsername || !monitorPassword) {
   throw new Error("MongoDB bootstrap credentials are missing.");
 }
 if (memberHosts.length !== 3) {
@@ -84,6 +86,19 @@ if (!auditDatabase.getUser(appUsername)) {
     user: appUsername,
     pwd: appPassword,
     roles: [{ role: "readWrite", db: databaseName }],
+  });
+}
+
+if (admin.getUser(monitorUsername)) {
+  admin.updateUser(monitorUsername, {
+    pwd: monitorPassword,
+    roles: [{ role: "clusterMonitor", db: "admin" }],
+  });
+} else {
+  admin.createUser({
+    user: monitorUsername,
+    pwd: monitorPassword,
+    roles: [{ role: "clusterMonitor", db: "admin" }],
   });
 }
 

@@ -51,6 +51,7 @@ router.post('/api/transacciones', async (req: Request, res: Response) => {
     }
 
     const dataB: TransaccionRespuestaB = await resModuloB.json();
+    const instanciaB = resModuloB.headers.get('x-instance-id');
     transaccionId = dataB.transaccion_id;
 
     // 3. Paso 2 del flujo: Generar hash SHA-256 y notificar al Módulo C (Auditoría / MongoDB)
@@ -89,6 +90,8 @@ router.post('/api/transacciones', async (req: Request, res: Response) => {
     }
 
     const dataC: AuditoriaRespuestaC = await resModuloC.json();
+    res.setHeader('X-Modulo-B-Instance', instanciaB || 'no disponible');
+    res.setHeader('X-Modulo-C-Instance', resModuloC.headers.get('x-instance-id') || 'no disponible');
 
     // 4. Retorno exitoso al cliente exterior (Postman/curl)[cite: 1, 4]
     return res.status(201).json({
@@ -166,6 +169,7 @@ router.post('/api/pedidos', async (req: Request, res: Response) => {
     }
 
     const dataB: TransaccionRespuestaB = await resModuloB.json();
+    const instanciaB = resModuloB.headers.get('x-instance-id');
     pedidoIdCreado = dataB.transaccion_id;
     const payloadHash = crypto
       .createHash('sha256')
@@ -199,6 +203,8 @@ router.post('/api/pedidos', async (req: Request, res: Response) => {
     }
 
     const dataC: AuditoriaRespuestaC = await resModuloC.json();
+    res.setHeader('X-Modulo-B-Instance', instanciaB || 'no disponible');
+    res.setHeader('X-Modulo-C-Instance', resModuloC.headers.get('x-instance-id') || 'no disponible');
     return res.status(201).json({
       mensaje: 'Pedido creado exitosamente',
       pedido: {
@@ -239,6 +245,7 @@ router.get('/api/pedidos', async (_req: Request, res: Response) => {
     }
 
     try {
+      res.setHeader('X-Modulo-B-Instance', resModuloB.headers.get('x-instance-id') || 'no disponible');
       return res.status(resModuloB.status).json(JSON.parse(contenido));
     } catch {
       return res.status(502).json({
@@ -271,6 +278,7 @@ router.get('/api/auditoria', async (_req: Request, res: Response) => {
     }
 
     try {
+      res.setHeader('X-Modulo-C-Instance', resModuloC.headers.get('x-instance-id') || 'no disponible');
       return res.status(200).json(JSON.parse(contenido));
     } catch {
       return res.status(502).json({
@@ -324,6 +332,8 @@ router.delete('/api/transacciones/:transaccion_id', async (req: Request, res: Re
         detalle: contenidoC
       });
     }
+    res.setHeader('X-Modulo-B-Instance', resModuloB.headers.get('x-instance-id') || 'no disponible');
+    res.setHeader('X-Modulo-C-Instance', resModuloC.headers.get('x-instance-id') || 'no disponible');
 
     let auditoria: unknown;
     try {

@@ -50,6 +50,7 @@ router.post('/api/entregas/asignar', async (req: Request, res: Response) => {
     }
 
     let dataB: unknown;
+    const instanciaB = resModuloB.headers.get('x-instance-id');
     try {
       dataB = JSON.parse(contenidoB);
     } catch {
@@ -86,6 +87,8 @@ router.post('/api/entregas/asignar', async (req: Request, res: Response) => {
     }
 
     const dataC: AuditoriaRespuestaC = await resModuloC.json();
+    res.setHeader('X-Modulo-B-Instance', instanciaB || 'no disponible');
+    res.setHeader('X-Modulo-C-Instance', resModuloC.headers.get('x-instance-id') || 'no disponible');
     return res.status(201).json({
       entrega: dataB,
       auditoria: dataC
@@ -152,6 +155,7 @@ router.patch('/api/entregas/:pedido_id/estado', async (req: Request, res: Respon
     }
 
     let dataB: unknown;
+    const instanciaB = resModuloB.headers.get('x-instance-id');
     try {
       dataB = JSON.parse(contenidoB);
     } catch {
@@ -188,6 +192,8 @@ router.patch('/api/entregas/:pedido_id/estado', async (req: Request, res: Respon
     }
 
     const dataC: AuditoriaRespuestaC = await resModuloC.json();
+    res.setHeader('X-Modulo-B-Instance', instanciaB || 'no disponible');
+    res.setHeader('X-Modulo-C-Instance', resModuloC.headers.get('x-instance-id') || 'no disponible');
     return res.status(200).json({
       entrega: dataB,
       auditoria: dataC
@@ -228,6 +234,7 @@ router.get('/api/entregas/:pedido_id', async (req: Request, res: Response) => {
     }
 
     try {
+      res.setHeader('X-Modulo-B-Instance', resModuloB.headers.get('x-instance-id') || 'no disponible');
       return res.status(resModuloB.status).json(JSON.parse(contenido));
     } catch {
       return res.status(502).json({
