@@ -8,6 +8,7 @@ timeout_seconds=${FAILOVER_TIMEOUT_SECONDS:-90}
 leader=
 observer=
 leader_stopped=0
+results_dir=${FAILOVER_RESULTS_DIR:-test-results}
 
 for value in "$workers" "$requests_per_worker" "$timeout_seconds"; do
     if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
@@ -15,6 +16,11 @@ for value in "$workers" "$requests_per_worker" "$timeout_seconds"; do
         exit 2
     fi
 done
+
+mkdir -p "$results_dir"
+report="$results_dir/postgres-failover-$(date -u +%Y%m%dT%H%M%SZ).log"
+exec > >(tee "$report") 2>&1
+printf 'Saving PostgreSQL failover evidence to %s\n' "$report"
 
 workdir=$(mktemp -d)
 
@@ -68,6 +74,22 @@ send_requests() {
         if [[ ! "$status" =~ ^2[0-9][0-9]$ ]]; then
             printf 'worker=%s request=%s http=%s body=%s\n' "$worker" "$request" "$status" \
                 "$(cat "$workdir/response-$id.json" 2>/dev/null || true)" >> "$workdir/errors"
+        else
+            transaction_id=$(python3 -c '
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as response:
+        print(json.load(response).get("transaccion", {}).get("transaccion_id", ""))
+except (OSError, ValueError, AttributeError):
+    print("")
+' "$workdir/response-$id.json")
+            if [[ "$transaction_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+                printf '%s\n' "$transaction_id" >> "$workdir/confirmed_ids"
+            else
+                printf 'worker=%s request=%s returned 2xx without a transaction ID\n' "$worker" "$request" >> "$workdir/errors"
+            fi
         fi
         sleep 0.25
     done
@@ -207,6 +229,42 @@ successful_requests=$(awk '$3 ~ /^http=2/ {count++} END {print count+0}' "$workd
 transaction_delta=$((final_transaction_count - initial_transaction_count))
 printf 'Transaction rows before/after: %s/%s (delta %s); successful HTTP requests: %s.\n' \
     "$initial_transaction_count" "$final_transaction_count" "$transaction_delta" "$successful_requests"
+
+confirmed_ids=()
+if [[ -f "$workdir/confirmed_ids" ]]; then
+    mapfile -t confirmed_ids < "$workdir/confirmed_ids"
+fi
+confirmed_ids_count=${#confirmed_ids[@]}
+if [[ $confirmed_ids_count -ne $successful_requests ]]; then
+    printf 'Could identify %s transaction IDs for %s acknowledged requests; RPO cannot be verified.\n' \
+        "$confirmed_ids_count" "$successful_requests" >&2
+    exit 1
+fi
+
+if [[ $confirmed_ids_count -gt 0 ]]; then
+    confirmed_ids_sql=$(printf "'%s'::uuid," "${confirmed_ids[@]}")
+    confirmed_ids_sql=${confirmed_ids_sql%,}
+    confirmed_survivors=$(docker compose exec -T \
+        -e FAILOVER_CONFIRMED_IDS="$confirmed_ids_sql" \
+        patroni1 sh -c '
+            PGPASSWORD="$PATRONI_SUPERUSER_PASSWORD" psql \
+                --host=haproxy-postgres1 \
+                --username="$PATRONI_SUPERUSER_USERNAME" \
+                --dbname="$DB_NAME" --quiet --no-align --tuples-only \
+                --command="SELECT count(*) FROM transacciones WHERE transaccion_id = ANY(ARRAY[$FAILOVER_CONFIRMED_IDS]::uuid[]);"
+        ')
+else
+    confirmed_survivors=0
+fi
+
+missing_confirmed=$((successful_requests - confirmed_survivors))
+printf 'RPO check: %s/%s acknowledged transactions survived; missing=%s.\n' \
+    "$confirmed_survivors" "$successful_requests" "$missing_confirmed"
+if [[ $missing_confirmed -ne 0 ]]; then
+    printf 'At least one acknowledged transaction is missing after failover.\n' >&2
+    exit 1
+fi
+
 if [[ $transaction_delta -ne $successful_requests ]]; then
     printf 'Row-count delta differs from successful responses; check concurrent traffic and reconcile uncertain requests before retrying.\n'
     exit 1

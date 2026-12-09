@@ -48,6 +48,8 @@ x-modulo-b: &modulo-b
       condition: service_healthy
     haproxy-postgres2:
       condition: service_healthy
+    postgres-bootstrap:
+      condition: service_completed_successfully
   networks:
     - distributed-network
   restart: unless-stopped
@@ -684,6 +686,26 @@ services:
 
   haproxy-postgres2:
     <<: *postgres-proxy
+
+  postgres-bootstrap:
+    image: postgres:17-alpine
+    entrypoint: ["/bin/sh", "/scripts/bootstrap-db.sh"]
+    environment:
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+    volumes:
+      - ./infra/postgres/bootstrap-db.sh:/scripts/bootstrap-db.sh:ro
+      - ./Modulo_B/database/init.sql:/scripts/init.sql:ro
+      - ./infra/postgres/partition-transacciones.sql:/scripts/partition-transacciones.sql:ro
+    depends_on:
+      haproxy-postgres1:
+        condition: service_healthy
+      haproxy-postgres2:
+        condition: service_healthy
+    networks:
+      - distributed-network
+    restart: "no"
 
 networks:
   distributed-network:

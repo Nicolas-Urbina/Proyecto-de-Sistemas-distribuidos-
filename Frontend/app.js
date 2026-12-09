@@ -156,6 +156,11 @@ function renderInfra() {
       const cards = (group.nodes || []).map(node => {
         const isDown = node.state === "down";
         const role = node.role || "desconocido";
+        const lag = node.replication_lag_bytes;
+        const lagValue = Number(lag);
+        const lagText = lag === null || lag === undefined || !Number.isFinite(lagValue)
+          ? ""
+          : ` · Lag: ${lagValue.toLocaleString()} B`;
         return `
           <div class="node-card ${isDown ? "down" : ""}">
             <div class="node-top">
@@ -164,7 +169,7 @@ function renderInfra() {
             </div>
             <div class="node-meta">
               <span>${escapeHtml(node.tech || "—")}</span>
-              <span>${escapeHtml(node.health || node.detail || "")}</span>
+              <span>${escapeHtml(node.health || node.detail || "")}${escapeHtml(lagText)}</span>
             </div>
           </div>`;
       }).join("");

@@ -55,9 +55,9 @@ class DatabaseRoleTests(unittest.TestCase):
             "fetch_json",
             return_value={
                 "members": [
-                    {"name": "patroni1", "role": "leader", "state": "running"},
-                    {"name": "patroni2", "role": "replica", "state": "streaming"},
-                    {"name": "patroni3", "role": "sync_standby", "state": "streaming"},
+                    {"name": "patroni1", "role": "leader", "state": "running", "lag": 0},
+                    {"name": "patroni2", "role": "replica", "state": "streaming", "lag": 2048},
+                    {"name": "patroni3", "role": "sync_standby", "state": "streaming", "lag": 0},
                 ]
             },
         ):
@@ -68,6 +68,7 @@ class DatabaseRoleTests(unittest.TestCase):
         self.assertEqual(roles["patroni1"]["role"], "Primary")
         self.assertEqual(roles["patroni2"]["role"], "Replica")
         self.assertEqual(roles["patroni3"]["role"], "Replica")
+        self.assertEqual(roles["patroni2"]["replication_lag_bytes"], 2048)
         self.assertTrue(all(node["state"] == "online" for node in roles.values()))
         self.assertEqual(errors, [])
 

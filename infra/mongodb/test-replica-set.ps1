@@ -6,6 +6,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 Push-Location $repositoryRoot
+$resultsDirectory = Join-Path $repositoryRoot 'test-results'
+New-Item -ItemType Directory -Force -Path $resultsDirectory | Out-Null
+$transcriptPath = Join-Path $resultsDirectory "mongodb-replica-set-$([guid]::NewGuid().ToString('N')).log"
+Start-Transcript -Path $transcriptPath -Force | Out-Null
 
 $createdTransactionIds = [System.Collections.Generic.List[string]]::new()
 $createdAuditTransactionIds = [System.Collections.Generic.List[string]]::new()
@@ -46,6 +50,48 @@ function Invoke-MongoAdmin {
   }
   $arguments += @('--eval', $Expression)
   return Invoke-Docker -DockerArguments $arguments
+}
+
+function Invoke-AuditWriteThroughModuleC {
+  param([Parameter(Mandatory = $true)][string]$PayloadJson)
+
+  $payloadFileName = "mongodb-failover-audit-$([guid]::NewGuid().ToString('N')).json"
+  $hostPayloadFile = Join-Path ([System.IO.Path]::GetTempPath()) $payloadFileName
+  $containerPayloadFile = "/tmp/$payloadFileName"
+  $containerOutput = Invoke-Docker -DockerArguments @('compose', 'ps', '-q', 'nginx-c')
+  $containerId = $containerOutput -split "`r?`n" |
+    Where-Object { $_ -match '^[0-9a-f]{12,64}$' } |
+    Select-Object -First 1
+  if (-not $containerId) {
+    throw 'Could not resolve the nginx-c container for the Module C audit request.'
+  }
+
+  [System.IO.File]::WriteAllText(
+    $hostPayloadFile,
+    $PayloadJson,
+    [System.Text.UTF8Encoding]::new($false)
+  )
+  try {
+    Invoke-Docker -DockerArguments @('cp', $hostPayloadFile, "$containerId`:$containerPayloadFile") | Out-Null
+    $output = Invoke-Docker -DockerArguments @(
+      'exec', $containerId, 'wget', '-qO-',
+      '--header=Content-Type: application/json',
+      "--post-file=$containerPayloadFile",
+      'http://127.0.0.1:6001/api/auditoria'
+    )
+    try {
+      return ConvertFrom-Json -InputObject $output
+    } catch {
+      throw "Module C returned invalid JSON after the replica-set failover: $output"
+    }
+  } finally {
+    try {
+      Invoke-Docker -DockerArguments @('exec', $containerId, 'rm', '-f', $containerPayloadFile) | Out-Null
+    } catch {
+      Write-Warning "Could not remove temporary audit payload from nginx-c: $($_.Exception.Message)"
+    }
+    Remove-Item -LiteralPath $hostPayloadFile -Force
+  }
 }
 
 function Start-ComposeContainer {
@@ -90,11 +136,22 @@ function Remove-TestTransactions {
   if ($transactionIdsToRemove.Count -gt 0) {
     $quotedIds = @($transactionIdsToRemove | ForEach-Object { "'$_'" }) -join ','
     $sql = "WITH deleted AS (DELETE FROM transacciones WHERE transaccion_id IN ($quotedIds) RETURNING 1) SELECT count(*) FROM deleted;"
-    $postgresCommand = 'PGPASSWORD="$PATRONI_SUPERUSER_PASSWORD" psql --host=haproxy-postgres1 --username="$PATRONI_SUPERUSER_USERNAME" --dbname="$DB_NAME" --set=ON_ERROR_STOP=1 --no-align --tuples-only --command="' + $sql + '"'
-    $postgresOutput = Invoke-Docker -DockerArguments @('compose', 'exec', '-T', 'patroni1', 'sh', '-c', $postgresCommand)
-    $postgresMatch = [regex]::Match($postgresOutput, '(?m)^\s*(\d+)\s*$')
+    $postgresCommand = 'PGPASSWORD="$PATRONI_SUPERUSER_PASSWORD" psql --host=haproxy-postgres1 --username="$PATRONI_SUPERUSER_USERNAME" --dbname="$DB_NAME" --no-psqlrc --set=ON_ERROR_STOP=1 --no-align --tuples-only --command="$TEST_SQL"'
+    $previousErrorPreference = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = 'Continue'
+      $postgresOutput = $postgresCommand | & docker compose exec -T -i -e "TEST_SQL=$sql" patroni1 sh 2>&1
+      $postgresExitCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $previousErrorPreference
+    }
+    $postgresOutputText = ($postgresOutput | ForEach-Object { "$_" }) -join "`n"
+    if ($postgresExitCode -ne 0) {
+      throw "Could not delete test transactions from PostgreSQL: $postgresOutputText"
+    }
+    $postgresMatch = [regex]::Match($postgresOutputText, '(?m)^\s*(\d+)\s*$')
     if (-not $postgresMatch.Success) {
-      throw "Could not confirm PostgreSQL test-data cleanup: $postgresOutput"
+      throw "Could not confirm PostgreSQL test-data cleanup: $postgresOutputText"
     }
     $postgresDeleted = [int]$postgresMatch.Groups[1].Value
   }
@@ -179,6 +236,7 @@ function New-TestTransactionIdForPartition {
 }
 
 try {
+  Write-Output "MongoDB replica-set test evidence: $transcriptPath"
   $replicaSetMembers = @{
     rs0 = @('mongodb1', 'mongodb2', 'mongodb3')
     rs1 = @('mongodb4', 'mongodb5', 'mongodb6')
@@ -311,17 +369,12 @@ try {
         origen_ip = '127.0.0.1'
         payload_hash = "failover-$runId-$replicaSet"
       } | ConvertTo-Json -Compress
-      $recoveryResponse = Invoke-RestMethod `
-        -Uri 'http://localhost:8080/api/auditoria' `
-        -Method Post `
-        -ContentType 'application/json' `
-        -Body $recoveryPayload `
-        -TimeoutSec 60
+      $recoveryResponse = Invoke-AuditWriteThroughModuleC -PayloadJson $recoveryPayload
       if (-not $recoveryResponse.auditoria_id) {
-        throw "$replicaSet application write after election returned no audit ID."
+        throw "$replicaSet Module C write after election returned no audit ID."
       }
       $createdAuditTransactionIds.Add($auditTransactionId)
-      Write-Output "$replicaSet application write after election succeeded."
+      Write-Output "$replicaSet Module C write after election succeeded."
     } finally {
       Start-ComposeContainer -Service $stoppedPrimary
       $stoppedPrimary = $null
@@ -371,6 +424,7 @@ try {
       }
       Write-Output "$member replicated all $replicatedCount test audits for $replicaSet."
     }
+    Write-Output "RPO check $replicaSet`: all $($shardTransactionIds.Count) acknowledged audit records survived on every member."
   }
 
   if ($failedRequests.Count -gt 0) {
@@ -396,6 +450,7 @@ try {
   } catch {
     Write-Warning "Test-data cleanup failed: $($_.Exception.Message)"
   }
+  Stop-Transcript | Out-Null
 
   Pop-Location
 }

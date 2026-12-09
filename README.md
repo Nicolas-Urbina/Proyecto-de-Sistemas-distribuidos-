@@ -30,10 +30,51 @@ subirse al repositorio. Inicia el stack normal con:
 docker compose up -d --build
 ```
 
+Si existe el contenedor de MongoDB standalone legado `db-nosql`, asegúrate de
+que esté detenido antes del arranque normal: `mongodb1` reutiliza su volumen
+`mongo-data` y dos procesos MongoDB no pueden abrirlo simultáneamente. Puedes
+comprobarlo con `docker ps -a`; si está ejecutándose, usa `docker stop db-nosql`.
+No elimines el contenedor ni el volumen para resolver un conflicto de bloqueo.
+
+`postgres-bootstrap` espera que Patroni y ambos HAProxy estén saludables. Si
+`DB_NAME` todavía no existe, crea la base y aplica el esquema inicial y el
+particionamiento RANGE antes de arrancar Módulo B. Si ya existe, no modifica su
+esquema ni sus datos.
+
 Entre los módulos de aplicación, solamente NGINX A se publica como gateway en
 `127.0.0.1:8080`; la interfaz web se publica por separado en
 `127.0.0.1:8081`. Ningún puerto de A1–A3, B1–B3, C1–C3, NGINX B, NGINX C ni
 los nodos de base de datos se publica directamente en el host.
+
+### Diagrama de arquitectura
+
+```mermaid
+flowchart LR
+    Browser["Navegador"] --> Frontend["Frontend NGINX :8081"]
+    Frontend --> NginxA["NGINX A :8080"]
+    NginxA --> A1["Módulo A x3"]
+    A1 --> NginxB["NGINX B"]
+    A1 --> NginxC["NGINX C"]
+    NginxB --> B1["Módulo B x3"]
+    B1 --> HAProxy1["HAProxy PostgreSQL 1"]
+    B1 --> HAProxy2["HAProxy PostgreSQL 2"]
+    HAProxy1 --> PG["Patroni: PostgreSQL primario/réplicas x3"]
+    HAProxy2 --> PG
+    PG -. "DCS / elección" .-> Etcd["etcd x3"]
+    NginxC --> C1["Módulo C x3"]
+    C1 --> Hash["Partición lógica FNV-1a"]
+    Hash --> RS0["MongoDB rs0: 3 miembros"]
+    Hash --> RS1["MongoDB rs1: 3 miembros"]
+    Monitor["Monitor"] --> DockerProxy["Proxy Docker de solo lectura"]
+    Monitor --> PG
+    Monitor --> NginxC
+```
+
+Compose segmenta las redes de aplicación, PostgreSQL, etcd y MongoDB. Las
+réplicas de aplicación y de datos tienen contenedores/volúmenes separados; el
+diagrama no implica distribución entre hosts. Los balanceadores NGINX, el
+frontend, el monitor y el host Docker siguen siendo instancias/puntos únicos
+de falla.
 
 ### Usar el frontend
 
@@ -42,8 +83,9 @@ interfaz HTML/CSS/JavaScript existente y obtiene los datos por NGINX A:
 
 - **Monitoreo:** consulta cada 15 segundos el estado de A/B/C, NGINX/HAProxy,
   miembros Patroni, primarios y réplicas MongoDB, eventos de contenedor,
-  cambios de primario y errores; también puedes actualizar manualmente. El
-  estado `streaming` de Patroni se muestra como una réplica disponible.
+  cambios de primario, errores y lag reportado por Patroni para las réplicas
+  PostgreSQL; también puedes actualizar manualmente. El estado `streaming` de
+  Patroni se muestra como una réplica disponible.
 - **Pedidos:** crea pedidos y selecciónalos en la lista filtrable para consultar
   sus datos, progreso e historial cronológico en una ficha única. Desde ella
   puedes asignar o cambiar repartidor mientras siga pendiente/asignado, y
@@ -82,6 +124,119 @@ docker compose logs -f nginx-a nginx-b nginx-c
 
 `docker compose down` detiene todo el stack, pero conserva los volúmenes.
 Nunca uses `docker compose down -v`: eliminaría los datos persistentes.
+
+### Ejecutar pruebas de carga y failover
+
+Ejecuta cada prueba en un entorno de pruebas, con el stack levantado y sin
+tráfico de otros usuarios. Las pruebas de failover detienen o aíslan
+temporalmente servicios; la carga y el failover crean datos de prueba. Los
+logs y, cuando corresponda, los CSV quedan en `test-results/`, excluido de Git.
+
+#### Preparar PowerShell
+
+En Windows, abre PowerShell desde la raíz del repositorio y habilita scripts
+solo para esa sesión (no cambia la política permanente del equipo):
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+```
+
+Mantén esa misma terminal abierta para ejecutar las pruebas PowerShell de abajo.
+Como alternativa, puedes lanzar un script en un proceso separado con
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <ruta-del-script>`.
+
+#### Prueba de carga
+
+La prueba envía POST de transacciones y GET de pedidos en dos etapas: con el
+número de usuarios indicado y con el doble. Por ejemplo, con 3 usuarios y 10
+solicitudes por usuario, espera 30 solicitudes en `baseline` y 60 en
+`double-load` (72 escrituras POST en total si todas las solicitudes funcionan).
+Genera un resumen CSV con solicitudes exitosas/fallidas, TPS y latencias p95/p99;
+también captura CPU/memoria de los contenedores y conexiones activas de
+PostgreSQL. Intenta borrar las transacciones de prueba que recibió como
+respuesta:
+
+```powershell
+.\scripts\test-load.ps1 -Users 3 -RequestsPerUser 10
+```
+
+**Éxito:** las dos etapas terminan sin solicitudes fallidas y, si las 90
+solicitudes completaron, el CSV refleja 30/30 y 60/60. Confirma también que la
+salida indique que se limpiaron las 72 transacciones de prueba; si hay un aviso
+de limpieza, revisa los IDs indicados. TPS y p95/p99 son mediciones, no tienen
+un umbral fijo de aprobación en este script.
+
+#### Failover de PostgreSQL
+
+Esta prueba Bash detiene brevemente al primario actual mientras envía solicitudes
+al gateway. En Windows, ejecútala desde Git Bash o WSL con Docker disponible;
+desde la raíz del repositorio:
+
+```bash
+scripts/test-postgres-failover.sh
+```
+
+De forma predeterminada usa 2 workers con 6 solicitudes cada uno y espera hasta
+90 segundos por la elección. Durante la promoción puede haber errores `502` o
+`503`; un cliente no debe reintentar a ciegas una escritura cuyo resultado sea
+incierto. Las solicitudes con respuesta exitosa sí deben devolver un ID de
+transacción y sobrevivir al failover.
+
+**Éxito:** el script termina con código de salida 0, informa un nuevo líder,
+verifica que ambos HAProxy acepten escrituras y que la API vuelva a estar
+saludable, y confirma que todas las transacciones reconocidas por HTTP sigan en
+PostgreSQL (`missing=0`). Al final deben quedar exactamente un líder y dos
+réplicas en streaming. Una solicitud que falla durante la ventana no implica
+por sí sola que la prueba haya fallado; revisa el resultado HTTP y los conteos
+de RPO y el cambio en el número de filas. Para que el ensayo sea concluyente,
+debe haber al menos una solicitud 2xx; si todas fallan, considera el resultado
+inconcluso aunque el script no reporte pérdida de datos. El script deja las
+transacciones de este ensayo en la base: ejecútalo en un entorno de pruebas
+aislado. El log se guarda como
+`test-results/postgres-failover-<fecha>.log`.
+
+#### Partición de red de PostgreSQL (opcional)
+
+Esta prueba aísla al primario de la red de etcd por al menos 30 segundos y
+requiere confirmación explícita. Puede pausar escrituras mientras Patroni vence
+el lease. El script puede extender el aislamiento hasta 60 segundos adicionales
+mientras verifica la elección y el enrutamiento; después vuelve a conectar el
+nodo y comprueba la recuperación del clúster:
+
+```powershell
+.\scripts\test-postgres-network-partition.ps1 -ConfirmPrimaryNetworkPartition
+```
+
+**Éxito:** el script termina sin error y el log muestra que Patroni eligió un
+nuevo primario, ambos HAProxy recuperaron rutas de escritura, el endpoint de
+salud del gateway respondió y el nodo aislado volvió a formar un clúster con un
+primario y dos réplicas en streaming. El log se guarda en `test-results/`.
+
+#### Failover de MongoDB
+
+```powershell
+.\infra\mongodb\test-replica-set.ps1 -Iterations 12
+```
+
+Con `-Iterations 12`, primero envía 12 transacciones concurrentes y luego detiene
+el primario de cada Replica Set, verifica una nueva elección y escribe una
+auditoría tras cada elección. El nodo detenido se vuelve a iniciar al terminar
+cada escenario.
+
+**Éxito:** las 12 solicitudes concurrentes tienen éxito; cada Replica Set
+conserva exactamente un primario y dos secundarios; cada auditoría aceptada se
+replica en los tres miembros de su set; y los nodos detenidos se reincorporan.
+Busca en la salida las líneas de elección, escritura posterior al failover,
+replicación y `RPO check`; no debe haber excepciones ni avisos de limpieza. TPS
+y p95/p99 son métricas informativas, no umbrales de aprobación. El transcript
+se guarda en `test-results/mongodb-replica-set-<id>.log`.
+
+Si una prueba falla, conserva el log y revisa primero `docker compose ps` y los
+logs de los servicios afectados; no vuelvas a ejecutar una prueba disruptiva
+hasta confirmar que el clúster se recuperó. Guarda y adjunta logs/CSV al
+informe. Las capturas del dashboard deben tomarse durante la ejecución; no se
+generan automáticamente. Estas pruebas no sustituyen un ensayo de pérdida del
+host: toda la topología Compose se ejecuta en una sola máquina.
 
 ## Balanceo, tolerancia a fallos y observabilidad
 
@@ -486,6 +641,10 @@ un standby síncrono disponible. Patroni administra esta política en su
 configuración dinámica de etcd; cambiar solo `bootstrap.dcs` en
 `infra/patroni/patroni.yml` no modifica un clúster ya inicializado.
 
+HAProxy enruta las conexiones de escritura al primario; actualmente no hay un
+pool separado de lectura que distribuya consultas entre las réplicas. El
+failover automático redirige conexiones nuevas al primario elegido.
+
 Módulo B usa `pool_pre_ping` y reintenta únicamente la apertura de conexiones
 durante aproximadamente 25 segundos. No reejecuta sentencias ni transacciones
 con resultado incierto. Durante una elección pueden producirse errores `502` o
@@ -515,13 +674,48 @@ $pg = docker compose ps -q patroni1
 docker exec $pg patronictl -c /etc/patroni.yml list
 ```
 
-La prueba de failover genera solicitudes POST y puede producir resultados
-inciertos durante la elección; ejecútala en una ventana sin otro tráfico de
-escritura y no reintentes manualmente las solicitudes que fallen:
+Para ejecutar el ensayo y consultar sus criterios de éxito, sigue la sección
+[Ejecutar pruebas de carga y failover](#ejecutar-pruebas-de-carga-y-failover).
+El failover genera solicitudes POST y puede producir resultados inciertos
+durante la elección; ejecútalo sin otro tráfico de escritura y no reintentes
+manualmente las solicitudes que fallen.
 
-```bash
-scripts/test-postgres-failover.sh
-```
+#### Runbook: caída del primario PostgreSQL
+
+1. Consultar el estado desde cualquier nodo Patroni disponible:
+
+   ```powershell
+   docker compose exec -T patroni1 patronictl -c /etc/patroni.yml list
+   ```
+
+2. Patroni debe elegir un nuevo `Leader`; confirmar que hay exactamente un
+   primario y dos réplicas `streaming`. Durante la elección puede haber errores
+   `502`/`503`; no reintentar a ciegas una escritura cuyo resultado sea
+   incierto.
+3. Confirmar que ambos proxies enrutan a un primario escribible y que la API
+   está saludable:
+
+   ```powershell
+   docker compose exec -T patroni1 sh -c 'PGPASSWORD="$PATRONI_SUPERUSER_PASSWORD" psql --host=haproxy-postgres1 --username="$PATRONI_SUPERUSER_USERNAME" --dbname=postgres --tuples-only --no-align --command="SELECT pg_is_in_recovery();"'
+   docker compose exec -T patroni1 sh -c 'PGPASSWORD="$PATRONI_SUPERUSER_PASSWORD" psql --host=haproxy-postgres2 --username="$PATRONI_SUPERUSER_USERNAME" --dbname=postgres --tuples-only --no-align --command="SELECT pg_is_in_recovery();"'
+   Invoke-WebRequest -UseBasicParsing -Uri http://localhost:8080/api/salud
+   ```
+
+   Ambos proxies deben devolver `f` en `pg_is_in_recovery()` y la API HTTP
+   `200`.
+4. No promover nodos manualmente ni borrar volúmenes. El antiguo primario debe
+   volver como réplica; si no lo hace, conservar los logs y el estado del
+   clúster, mantener el primario nuevo activo y revisar el procedimiento de
+   recuperación con el respaldo verificado antes de reinicializar cualquier
+   nodo.
+5. El ensayo automatizado registra tiempos de recuperación del proxy y de la
+   API, comprueba que las transacciones confirmadas antes del failover sigan
+   presentes y escribe su transcript en `test-results/`. Adjuntar esos
+   resultados al informe.
+
+El objetivo de RPO para escrituras confirmadas es cero, dado que Patroni está
+configurado con replicación síncrona estricta. No presentar ese objetivo como
+resultado medido hasta ejecutar el ensayo y adjuntar el log.
 
 La caída probada eligió `patroni3` después de detener `patroni1`; ambos HAProxy
 volvieron a enrutar escrituras y el nodo anterior se reincorporó como réplica.

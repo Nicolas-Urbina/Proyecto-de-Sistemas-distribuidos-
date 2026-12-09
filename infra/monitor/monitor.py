@@ -120,6 +120,7 @@ def make_nodes(expected, containers, roles=None):
             "tech": container.get("Image", "desconocido") if container else "desconocido",
             "port": "",
             "role": role,
+            "replication_lag_bytes": roles.get(service, {}).get("replication_lag_bytes"),
             **docker_status,
         })
     return nodes
@@ -152,6 +153,7 @@ def get_postgres_roles(errors):
                     "role": display_role,
                     "state": availability,
                     "health": state,
+                    "replication_lag_bytes": member.get("lag"),
                 }
             primary = next((name for name, value in members.items() if value["role"] == "Primary"), None)
             if not primary:
